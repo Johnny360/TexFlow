@@ -13,6 +13,7 @@ pub const ACCENT: Color32 = Color32::from_rgb(0x8B, 0x6C, 0xFF);
 pub const ACCENT_DIM: Color32 = Color32::from_rgb(0x3A, 0x31, 0x6B);
 pub const DANGER: Color32 = Color32::from_rgb(0xF0, 0x5D, 0x6C);
 pub const SUCCESS: Color32 = Color32::from_rgb(0x4C, 0xC9, 0x8F);
+pub const WARN: Color32 = Color32::from_rgb(0xFF, 0x9F, 0x1C);
 
 pub fn apply(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();

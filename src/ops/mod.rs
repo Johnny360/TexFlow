@@ -7,3 +7,4 @@ pub mod atlas;
 pub mod channels;
 pub mod paint;
 pub mod seamless;
+pub mod transform;

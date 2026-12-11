@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use image::{GrayImage, Luma, Rgba, RgbaImage};
 
+use crate::ops::adjust::Adjustments;
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Returns a new, globally unique number. Used for layer ids and revisions.
@@ -62,6 +64,33 @@ impl IRect {
     }
 }
 
+/// A non-destructive adjustment attached to a layer, limited by its own mask.
+/// A layer can have several, e.g. one per tree in a vegetation atlas.
+#[derive(Clone)]
+pub struct Adjustment {
+    pub id: u64,
+    pub name: String,
+    pub params: Adjustments,
+    /// Where it applies (same size as the layer): 255 = fully, 0 = not at all. `None` = everywhere.
+    pub mask: Option<Arc<GrayImage>>,
+    pub visible: bool,
+}
+
+impl Adjustment {
+    pub fn new(name: impl Into<String>, mask: Option<GrayImage>) -> Self {
+        Self { id: next_id(), name: name.into(), params: Adjustments::default(), mask: mask.map(Arc::new), visible: true }
+    }
+}
+
+/// What the brush and fills act on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Pixels,
+    LayerMask,
+    /// The mask of the adjustment with this id.
+    AdjustmentMask(u64),
+}
+
 #[derive(Clone)]
 pub struct Layer {
     pub id: u64,
@@ -70,14 +99,18 @@ pub struct Layer {
     pub image: Arc<RgbaImage>,
     /// Optional layer mask (same size as `image`): 255 = visible, 0 = hidden.
     pub mask: Option<Arc<GrayImage>>,
+    /// Non-destructive adjustments, applied in order.
+    pub adjustments: Vec<Adjustment>,
     pub x: i32,
     pub y: i32,
     pub visible: bool,
     pub locked: bool,
     pub opacity: f32,
-    /// Changes whenever the pixels or mask change (see [`Layer::touch`]).
+    /// Changes whenever the pixels, masks or adjustments change (see [`Layer::touch`]).
     pub rev: u64,
-    /// Region changed since the last texture upload, in layer pixels (for fast partial uploads while painting).
+    /// Changes on every partial change while painting (see [`Layer::mark_dirty`]).
+    pub generation: u64,
+    /// Region changed this frame, in layer pixels (for fast partial texture uploads while painting).
     pub dirty: Option<IRect>,
 }
 
@@ -88,12 +121,14 @@ impl Layer {
             name: name.into(),
             image: Arc::new(image),
             mask: None,
+            adjustments: Vec::new(),
             x: 0,
             y: 0,
             visible: true,
             locked: false,
             opacity: 1.0,
             rev: next_id(),
+            generation: 0,
             dirty: None,
         }
     }
@@ -120,6 +155,7 @@ impl Layer {
 
     /// Marks a region (layer pixels) as changed without forcing a full re-upload.
     pub fn mark_dirty(&mut self, r: IRect) {
+        self.generation = next_id();
         self.dirty = Some(match self.dirty {
             Some(d) => d.union(&r),
             None => r,
@@ -134,20 +170,97 @@ impl Layer {
         self.mask.as_mut().map(Arc::make_mut)
     }
 
-    /// Pixels as they are displayed: mask applied to alpha.
-    pub fn effective_rgba(&self, region: IRect) -> Vec<u8> {
-        let mut out = Vec::with_capacity((region.w * region.h * 4) as usize);
-        for y in region.y..region.bottom() {
-            for x in region.x..region.right() {
-                let p = self.image.get_pixel(x as u32, y as u32).0;
-                let a = match &self.mask {
-                    Some(m) => (p[3] as u32 * m.get_pixel(x as u32, y as u32).0[0] as u32 / 255) as u8,
-                    None => p[3],
-                };
-                out.extend_from_slice(&[p[0], p[1], p[2], a]);
+    pub fn adjustment(&self, id: u64) -> Option<&Adjustment> {
+        self.adjustments.iter().find(|a| a.id == id)
+    }
+    pub fn adjustment_mut(&mut self, id: u64) -> Option<&mut Adjustment> {
+        self.adjustments.iter_mut().find(|a| a.id == id)
+    }
+
+    /// The mask a target paints into, created (fully white) when it does not exist yet.
+    pub fn target_mask_mut(&mut self, t: Target) -> Option<&mut GrayImage> {
+        let (w, h) = (self.width(), self.height());
+        let slot = match t {
+            Target::Pixels => return None,
+            Target::LayerMask => &mut self.mask,
+            Target::AdjustmentMask(id) => &mut self.adjustment_mut(id)?.mask,
+        };
+        Some(Arc::make_mut(slot.get_or_insert_with(|| Arc::new(GrayImage::from_pixel(w, h, Luma([255]))))))
+    }
+
+    pub fn target_mask(&self, t: Target) -> Option<&Arc<GrayImage>> {
+        match t {
+            Target::Pixels => None,
+            Target::LayerMask => self.mask.as_ref(),
+            Target::AdjustmentMask(id) => self.adjustment(id)?.mask.as_ref(),
+        }
+    }
+
+    /// True when the pixels are displayed as they are (no mask, no visible adjustment).
+    pub fn is_plain(&self) -> bool {
+        self.mask.is_none() && !self.adjustments.iter().any(|a| a.visible && !a.params.is_identity())
+    }
+
+    /// One pixel as displayed: adjustments applied, layer mask in alpha (opacity not included).
+    #[inline]
+    pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        let mut p = self.image.get_pixel(x, y).0;
+        let mut adjusted = false;
+        let mut c = [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0];
+        for a in &self.adjustments {
+            if !a.visible || a.params.is_identity() {
+                continue;
+            }
+            let k = a.mask.as_ref().map_or(1.0, |m| m.get_pixel(x, y).0[0] as f32 / 255.0);
+            if k > 0.0 {
+                let d = a.params.apply_rgb(c);
+                for i in 0..3 {
+                    c[i] += (d[i] - c[i]) * k;
+                }
+                adjusted = true;
             }
         }
+        if adjusted {
+            for i in 0..3 {
+                p[i] = (c[i] * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        if let Some(m) = &self.mask {
+            p[3] = (p[3] as u32 * m.get_pixel(x, y).0[0] as u32 / 255) as u8;
+        }
+        p
+    }
+
+    /// Pixels of a region as they are displayed.
+    pub fn effective_rgba(&self, region: IRect) -> Vec<u8> {
+        use rayon::prelude::*;
+        let w = region.w.max(0) as usize;
+        let mut out = vec![0u8; w * region.h.max(0) as usize * 4];
+        if w == 0 {
+            return out;
+        }
+        out.par_chunks_mut(w * 4).enumerate().for_each(|(row, dst)| {
+            let y = (region.y + row as i32) as u32;
+            for i in 0..w {
+                let p = self.pixel((region.x + i as i32) as u32, y);
+                dst[i * 4..i * 4 + 4].copy_from_slice(&p);
+            }
+        });
         out
+    }
+
+    /// Applies a function to the pixels and every mask (used by resize, flip, tile…).
+    pub fn map_all(&mut self, f_rgba: impl Fn(&RgbaImage) -> RgbaImage, f_gray: impl Fn(&GrayImage) -> GrayImage) {
+        self.image = Arc::new(f_rgba(&self.image));
+        if let Some(m) = &self.mask {
+            self.mask = Some(Arc::new(f_gray(m)));
+        }
+        for a in &mut self.adjustments {
+            if let Some(m) = &a.mask {
+                a.mask = Some(Arc::new(f_gray(m)));
+            }
+        }
+        self.touch();
     }
 }
 
@@ -235,6 +348,8 @@ pub struct Document {
     pub layers: Vec<Layer>,
     pub active: usize,
     pub selection: Option<Selection>,
+    /// Extra layers selected together with the active one (ids), for moving or arranging several.
+    pub selected: Vec<u64>,
     pub dirty: bool,
     history: History,
 }
@@ -249,6 +364,7 @@ impl Document {
             layers: Vec::new(),
             active: 0,
             selection: None,
+            selected: Vec::new(),
             dirty: false,
             history: History::default(),
         }
@@ -269,6 +385,42 @@ impl Document {
     }
     pub fn active_layer_mut(&mut self) -> Option<&mut Layer> {
         self.layers.get_mut(self.active)
+    }
+
+    /// Indices of the selected layers (always includes the active one), bottom to top.
+    pub fn selected_indices(&self) -> Vec<usize> {
+        (0..self.layers.len()).filter(|&i| i == self.active || self.selected.contains(&self.layers[i].id)).collect()
+    }
+
+    pub fn is_selected(&self, i: usize) -> bool {
+        i == self.active || self.layers.get(i).is_some_and(|l| self.selected.contains(&l.id))
+    }
+
+    /// Makes `i` the active layer; with `add` the previous selection is kept (multi-select).
+    pub fn select_layer(&mut self, i: usize, add: bool) {
+        if add {
+            if let Some(cur) = self.layers.get(self.active) {
+                if !self.selected.contains(&cur.id) {
+                    self.selected.push(cur.id);
+                }
+            }
+        } else {
+            self.selected.clear();
+        }
+        self.active = i;
+    }
+
+    /// Removes `i` from a multi-selection.
+    pub fn deselect_layer(&mut self, i: usize) {
+        let id = self.layers[i].id;
+        self.selected.retain(|&s| s != id);
+        if i == self.active {
+            if let Some(j) = (0..self.layers.len()).rev().find(|&j| self.selected.contains(&self.layers[j].id)) {
+                self.active = j;
+                let id = self.layers[j].id;
+                self.selected.retain(|&s| s != id);
+            }
+        }
     }
 
     /// Saves the current state so it can be undone. Call before every change.
@@ -375,11 +527,8 @@ pub fn composite_layers(width: u32, height: u32, layers: &[&Layer]) -> RgbaImage
             let x1 = (l.x + l.width() as i32).min(width as i32);
             for x in x0..x1 {
                 let lx = (x - l.x) as u32;
-                let s = l.image.get_pixel(lx, ly).0;
-                let mut sa = s[3] as f32 / 255.0 * l.opacity;
-                if let Some(m) = &l.mask {
-                    sa *= m.get_pixel(lx, ly).0[0] as f32 / 255.0;
-                }
+                let s = l.pixel(lx, ly);
+                let sa = s[3] as f32 / 255.0 * l.opacity;
                 if sa <= 0.0 {
                     continue;
                 }
@@ -424,5 +573,19 @@ mod tests {
         assert_eq!(d.layers[0].image.get_pixel(0, 0).0, [0, 0, 0, 255]);
         d.redo();
         assert_eq!(d.layers[0].image.get_pixel(0, 0).0, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn adjustment_applies_only_inside_its_mask() {
+        let mut l = Layer::filled("a", 2, 1, [100, 100, 100, 255]);
+        let mut m = GrayImage::new(2, 1);
+        m.put_pixel(1, 0, Luma([255]));
+        let mut a = Adjustment::new("aj", Some(m));
+        a.params.invert = true;
+        l.adjustments.push(a);
+        assert_eq!(l.pixel(0, 0), [100, 100, 100, 255]);
+        assert_eq!(l.pixel(1, 0), [155, 155, 155, 255]);
+        let img = composite_layers(2, 1, &[&l]);
+        assert_eq!(img.get_pixel(1, 0).0, [155, 155, 155, 255]);
     }
 }

@@ -9,6 +9,7 @@ mod io;
 mod ops;
 mod panels;
 mod theme;
+mod widgets;
 
 fn main() -> eframe::Result {
     // Files passed on the command line (e.g. "Open with TexFlow") open as tabs.
@@ -19,7 +20,10 @@ fn main() -> eframe::Result {
             .with_title("TexFlow")
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([900.0, 560.0])
-            .with_drag_and_drop(true),
+            .with_drag_and_drop(true)
+            // TexFlow draws its own title bar (menu + window buttons).
+            .with_decorations(false)
+            .with_transparent(false),
         ..Default::default()
     };
     eframe::run_native("TexFlow", options, Box::new(|cc| Ok(Box::new(app::TexFlowApp::new(cc, files)))))

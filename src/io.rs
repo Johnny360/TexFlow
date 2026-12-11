@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail};
 use image::{DynamicImage, GrayImage, ImageFormat, RgbaImage};
 use serde::{Deserialize, Serialize};
 
-use crate::doc::{Document, Layer};
+use crate::doc::{Adjustment, Document, Layer};
 
 pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "tga", "bmp", "tif", "tiff", "webp", "dds", "gif", "ico", "hdr", "exr", "qoi"];
 pub const EXPORT_EXTENSIONS: &[&str] = &["png", "jpg", "tga", "bmp", "tiff", "webp"];
@@ -134,6 +134,16 @@ struct LayerEntry {
     opacity: f32,
     image: String,
     mask: Option<String>,
+    #[serde(default)]
+    adjustments: Vec<AdjustmentEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AdjustmentEntry {
+    name: String,
+    visible: bool,
+    params: crate::ops::adjust::Adjustments,
+    mask: Option<String>,
 }
 
 fn png_bytes(img: &DynamicImage) -> Result<Vec<u8>> {
@@ -165,7 +175,21 @@ pub fn save_texf(doc: &Document, path: &Path) -> Result<()> {
                 }
                 None => None,
             };
+            let mut adjustments = Vec::new();
+            for (j, a) in l.adjustments.iter().enumerate() {
+                let mask = match &a.mask {
+                    Some(m) => {
+                        let name = format!("adjustments/{i}_{j}.png");
+                        zip.start_file(&name, stored)?;
+                        zip.write_all(&png_bytes(&DynamicImage::ImageLuma8((**m).clone()))?)?;
+                        Some(name)
+                    }
+                    None => None,
+                };
+                adjustments.push(AdjustmentEntry { name: a.name.clone(), visible: a.visible, params: a.params, mask });
+            }
             entries.push(LayerEntry {
+                adjustments,
                 name: l.name.clone(),
                 x: l.x,
                 y: l.y,
@@ -183,7 +207,7 @@ pub fn save_texf(doc: &Document, path: &Path) -> Result<()> {
 
         let manifest = Manifest {
             format: "texflow".into(),
-            version: 1,
+            version: 2,
             width: doc.width,
             height: doc.height,
             active: doc.active,
@@ -211,7 +235,7 @@ pub fn load_texf(path: &Path) -> Result<Document> {
     if manifest.format != "texflow" {
         bail!("não é um projeto TexFlow");
     }
-    if manifest.version > 1 {
+    if manifest.version > 2 {
         bail!("projeto criado por uma versão mais nova do TexFlow");
     }
     let mut doc = Document::new(file_stem(path), manifest.width, manifest.height);
@@ -226,6 +250,16 @@ pub fn load_texf(path: &Path) -> Result<Document> {
         if let Some(m) = e.mask {
             let mask: GrayImage = image::load_from_memory_with_format(&read(&m)?, ImageFormat::Png)?.to_luma8();
             l.mask = Some(Arc::new(mask));
+        }
+        for a in e.adjustments {
+            let mask = match a.mask {
+                Some(m) => Some(image::load_from_memory_with_format(&read(&m)?, ImageFormat::Png)?.to_luma8()),
+                None => None,
+            };
+            let mut adj = Adjustment::new(a.name, mask);
+            adj.visible = a.visible;
+            adj.params = a.params;
+            l.adjustments.push(adj);
         }
         doc.layers.push(l);
     }
@@ -249,6 +283,9 @@ mod tests {
         top.y = 3;
         top.opacity = 0.5;
         top.mask = Some(Arc::new(GrayImage::from_pixel(4, 4, image::Luma([77]))));
+        let mut adj = Adjustment::new("árvore", Some(GrayImage::from_pixel(4, 4, image::Luma([200]))));
+        adj.params.saturation = -0.5;
+        top.adjustments.push(adj);
         doc.add_layer(top);
         save_texf(&doc, &path).unwrap();
 
@@ -258,6 +295,9 @@ mod tests {
         assert_eq!((t.name.as_str(), t.x, t.y, t.opacity), ("topo", 2, 3, 0.5));
         assert_eq!(t.image.get_pixel(0, 0).0, [200, 0, 0, 128]);
         assert_eq!(t.mask.as_ref().unwrap().get_pixel(1, 1).0, [77]);
+        let a = &t.adjustments[0];
+        assert_eq!((a.name.as_str(), a.params.saturation), ("árvore", -0.5));
+        assert_eq!(a.mask.as_ref().unwrap().get_pixel(0, 0).0, [200]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

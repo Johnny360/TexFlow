@@ -3,7 +3,8 @@
 use image::RgbaImage;
 use rayon::prelude::*;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Adjustments {
     /// -1..1
     pub brightness: f32,

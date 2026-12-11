@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::canvas::{self, Textures};
 use crate::dialogs::{self, Dialog};
-use crate::doc::{Document, IRect, Layer, Selection};
+use crate::doc::{Document, IRect, Layer, Selection, Target};
 use crate::io;
 use crate::ops::paint::Brush;
 use crate::{panels, theme};
@@ -57,7 +57,9 @@ impl CanvasBg {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tool {
     Move,
+    Transform,
     Select,
+    Lasso,
     Brush,
     Eraser,
     Fill,
@@ -66,12 +68,14 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 7] = [Tool::Move, Tool::Select, Tool::Brush, Tool::Eraser, Tool::Fill, Tool::Eyedropper, Tool::Hand];
+    pub const ALL: [Tool; 9] = [Tool::Move, Tool::Transform, Tool::Select, Tool::Lasso, Tool::Brush, Tool::Eraser, Tool::Fill, Tool::Eyedropper, Tool::Hand];
 
     pub fn icon(self) -> &'static str {
         match self {
             Tool::Move => icon::ARROWS_OUT_CARDINAL,
+            Tool::Transform => icon::BOUNDING_BOX,
             Tool::Select => icon::SELECTION,
+            Tool::Lasso => icon::POLYGON,
             Tool::Brush => icon::PAINT_BRUSH,
             Tool::Eraser => icon::ERASER,
             Tool::Fill => icon::PAINT_BUCKET,
@@ -82,8 +86,10 @@ impl Tool {
 
     pub fn name(self) -> &'static str {
         match self {
-            Tool::Move => "Mover",
-            Tool::Select => "Seleção retangular",
+            Tool::Move => "Mover (Shift+clique ou arraste no vazio para selecionar várias)",
+            Tool::Transform => "Transformar: escala e rotação (Shift = proporção, Ctrl/Alt = do centro)",
+            Tool::Select => "Seleção retangular (Shift soma, Alt subtrai)",
+            Tool::Lasso => "Laço poligonal: clique os pontos, feche no primeiro ou Enter",
             Tool::Brush => "Pincel",
             Tool::Eraser => "Borracha",
             Tool::Fill => "Balde de tinta",
@@ -92,10 +98,27 @@ impl Tool {
         }
     }
 
+    /// Short name for the options bar.
+    pub fn title(self) -> &'static str {
+        match self {
+            Tool::Move => "Mover",
+            Tool::Transform => "Transformar",
+            Tool::Select => "Seleção",
+            Tool::Lasso => "Laço poligonal",
+            Tool::Brush => "Pincel",
+            Tool::Eraser => "Borracha",
+            Tool::Fill => "Balde",
+            Tool::Eyedropper => "Conta-gotas",
+            Tool::Hand => "Mão",
+        }
+    }
+
     pub fn key(self) -> Key {
         match self {
             Tool::Move => Key::V,
+            Tool::Transform => Key::T,
             Tool::Select => Key::M,
+            Tool::Lasso => Key::L,
             Tool::Brush => Key::B,
             Tool::Eraser => Key::E,
             Tool::Fill => Key::G,
@@ -117,8 +140,15 @@ pub struct Settings {
     pub tile_preview: bool,
     pub layers_dock: Dock,
     pub canvas_bg: CanvasBg,
-    /// Smooth (bilinear) display when zoomed in, instead of crisp pixels.
+    /// Smooth (bilinear) display when zoomed in, instead of crisp pixels. Display only.
     pub smooth_zoom: bool,
+    /// Snap guide lines and "blocked" markers while moving.
+    pub show_guides: bool,
+    /// Red overlay over the parts hidden by the mask being painted.
+    pub mask_overlay: bool,
+    /// Height of the layer list in the layers panel.
+    pub layer_list_height: f32,
+    pub transform_keep_ratio: bool,
     pub jpeg_quality: u8,
     pub fill_tolerance: u8,
     pub brush_size: f32,
@@ -141,6 +171,10 @@ impl Default for Settings {
             layers_dock: Dock::Right,
             canvas_bg: CanvasBg::CheckerDark,
             smooth_zoom: false,
+            show_guides: true,
+            mask_overlay: true,
+            layer_list_height: 260.0,
+            transform_keep_ratio: false,
             jpeg_quality: 92,
             fill_tolerance: 16,
             brush_size: b.size,
@@ -187,8 +221,19 @@ pub struct Editor {
     pub settings: Settings,
     pub textures: Textures,
     pub drag: Option<canvas::Drag>,
-    /// Brush paints into the active layer's mask instead of its pixels.
-    pub edit_mask: bool,
+    /// What the brush and bucket paint into: pixels, the layer mask or an adjustment mask.
+    pub target: Target,
+    /// Pending free transform (transform tool).
+    pub transform: Option<canvas::TransformState>,
+    /// Points of the polygon lasso being drawn (document pixels).
+    pub lasso: Vec<egui::Pos2>,
+    pub lasso_mode: canvas::SelMode,
+    /// Floating layers window is being dragged (shows the dock zones).
+    pub dock_drag: bool,
+    /// Adjustment entry open for editing in the layers panel.
+    pub adj_open: Option<u64>,
+    /// Where to put the floating layers window on its next frame (after being dragged out).
+    pub float_pos: Option<egui::Pos2>,
     pub cursor_doc: Option<(i32, i32)>,
     pub renaming: Option<(u64, String)>,
     /// Image copied inside TexFlow, with its original position (pasted back in place).
@@ -227,7 +272,13 @@ impl TexFlowApp {
                 settings,
                 textures: Textures::default(),
                 drag: None,
-                edit_mask: false,
+                target: Target::Pixels,
+                transform: None,
+                lasso: Vec::new(),
+                lasso_mode: canvas::SelMode::Replace,
+                dock_drag: false,
+                adj_open: None,
+                float_pos: None,
                 cursor_doc: None,
                 renaming: None,
                 clip: None,
@@ -395,13 +446,35 @@ impl TexFlowApp {
     // ---------------------------------------------------------------- edit
 
     pub fn undo(&mut self) {
+        self.ed.transform = None;
         if let Some(d) = self.doc_mut() {
             d.undo();
         }
     }
     pub fn redo(&mut self) {
+        self.ed.transform = None;
         if let Some(d) = self.doc_mut() {
             d.redo();
+        }
+    }
+
+    /// Rotates / flips the selected layers around their centre.
+    fn layer_geometry(&mut self, label: &str, f: impl Fn(&RgbaImage) -> RgbaImage, g: impl Fn(&image::GrayImage) -> image::GrayImage, swaps: bool) {
+        self.ed.transform = None;
+        let Some(d) = self.doc_mut() else { return };
+        let idx: Vec<usize> = d.selected_indices().into_iter().filter(|&i| !d.layers[i].locked).collect();
+        if idx.is_empty() {
+            return;
+        }
+        d.checkpoint(label);
+        for i in idx {
+            let l = &mut d.layers[i];
+            let (cx, cy) = (l.x + l.width() as i32 / 2, l.y + l.height() as i32 / 2);
+            l.map_all(&f, &g);
+            if swaps {
+                l.x = cx - l.width() as i32 / 2;
+                l.y = cy - l.height() as i32 / 2;
+            }
         }
     }
 
@@ -421,7 +494,7 @@ impl TexFlowApp {
         for (x, y, p) in out.enumerate_pixels_mut() {
             let dx = region.x + x as i32;
             let dy = region.y + y as i32;
-            let mut px = layer.image.get_pixel((dx - lr.x) as u32, (dy - lr.y) as u32).0;
+            let mut px = layer.pixel((dx - lr.x) as u32, (dy - lr.y) as u32);
             let k = doc.selection.as_ref().map_or(1.0, |s| s.weight(dx, dy));
             px[3] = (px[3] as f32 * k).round() as u8;
             *p = image::Rgba(px);
@@ -562,7 +635,7 @@ impl TexFlowApp {
                 t.view.pan = egui::Vec2::ZERO;
             }
         }
-        if sc(Modifiers::NONE, Key::Delete) || sc(Modifiers::NONE, Key::Backspace) {
+        if self.ed.lasso.is_empty() && (sc(Modifiers::NONE, Key::Delete) || sc(Modifiers::NONE, Key::Backspace)) {
             if let Some(d) = self.doc_mut() {
                 d.checkpoint("Apagar");
                 clear_selection_pixels(d);
@@ -577,8 +650,11 @@ impl TexFlowApp {
         if sc(Modifiers::NONE, Key::CloseBracket) {
             self.ed.settings.brush_size = (self.ed.settings.brush_size * 1.2).min(1000.0);
         }
-        if sc(Modifiers::NONE, Key::T) {
+        if sc(Modifiers::SHIFT, Key::T) {
             self.ed.settings.tile_preview = !self.ed.settings.tile_preview;
+        }
+        if sc(cmd, Key::T) {
+            self.ed.tool = Tool::Transform;
         }
         for t in Tool::ALL {
             if sc(Modifiers::NONE, t.key()) {
@@ -612,6 +688,15 @@ impl TexFlowApp {
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         let has_doc = !self.tabs.is_empty();
+        // Empty space of the bar moves the window (it has no system title bar); double click maximizes.
+        let bar = ui.interact(ui.max_rect(), ui.scope_id().with("title-drag"), egui::Sense::click_and_drag());
+        if bar.drag_started_by(egui::PointerButton::Primary) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if bar.double_clicked() {
+            let max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+        }
         egui::MenuBar::new().ui(ui, |ui| {
             ui.label(RichText::new(format!("{} TexFlow", icon::STACK)).strong().color(theme::ACCENT));
             ui.add_space(8.0);
@@ -724,7 +809,14 @@ impl TexFlowApp {
                     }
                     ui.separator();
                     if ui.button(format!("{} Organizar como atlas…", icon::SQUARES_FOUR)).clicked() {
-                        self.dialog = Some(Dialog::atlas());
+                        self.dialog = self.tab().map(|t| Dialog::atlas(&t.doc));
+                    }
+                    if ui.button(format!("{} Repetir / clonar (tile)…", icon::REPEAT)).clicked() {
+                        self.dialog = self.tab().map(|t| Dialog::repeat(&t.doc));
+                    }
+                    ui.separator();
+                    if ui.button(format!("{} Redimensionar imagem…", icon::CORNERS_OUT)).clicked() {
+                        self.dialog = self.tab().map(|t| Dialog::resize_image(&t.doc));
                     }
                     if ui.button("Tamanho da tela…").clicked() {
                         self.dialog = self.tab().map(|t| Dialog::canvas_size(&t.doc));
@@ -733,6 +825,23 @@ impl TexFlowApp {
                         if let Some(d) = self.doc_mut() {
                             fit_canvas_to_layers(d);
                         }
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Camada ativa").small().color(theme::TEXT_DIM));
+                    if ui.button(format!("{} Transformar (escala / rotação)", icon::BOUNDING_BOX)).clicked() {
+                        self.ed.tool = Tool::Transform;
+                    }
+                    if ui.button(format!("{} Girar 90° horário", icon::ARROW_CLOCKWISE)).clicked() {
+                        self.layer_geometry("Girar 90°", |i| image::imageops::rotate90(i), |m| image::imageops::rotate90(m), true);
+                    }
+                    if ui.button(format!("{} Girar 90° anti-horário", icon::ARROW_COUNTER_CLOCKWISE)).clicked() {
+                        self.layer_geometry("Girar 90°", |i| image::imageops::rotate270(i), |m| image::imageops::rotate270(m), true);
+                    }
+                    if ui.button(format!("{} Espelhar na horizontal", icon::FLIP_HORIZONTAL)).clicked() {
+                        self.layer_geometry("Espelhar", |i| image::imageops::flip_horizontal(i), |m| image::imageops::flip_horizontal(m), false);
+                    }
+                    if ui.button(format!("{} Espelhar na vertical", icon::FLIP_VERTICAL)).clicked() {
+                        self.layer_geometry("Espelhar", |i| image::imageops::flip_vertical(i), |m| image::imageops::flip_vertical(m), false);
                     }
                     if ui.button("Deslocar metade (checar emendas)").clicked() {
                         if let Some(d) = self.doc_mut() {
@@ -766,8 +875,12 @@ impl TexFlowApp {
             });
 
             ui.menu_button("Exibir", |ui| {
-                ui.checkbox(&mut self.ed.settings.tile_preview, "Prévia repetida (tile)  [T]");
-                ui.checkbox(&mut self.ed.settings.smooth_zoom, "Zoom suave (sem pixels aparentes)");
+                ui.label(RichText::new("Só muda a tela, não a textura").small().color(theme::TEXT_DIM));
+                ui.checkbox(&mut self.ed.settings.tile_preview, "Prévia repetida (tile)  [Shift+T]");
+                ui.checkbox(&mut self.ed.settings.show_guides, "Guias de encaixe e bloqueio ao mover");
+                ui.checkbox(&mut self.ed.settings.mask_overlay, "Mostrar máscara em vermelho ao pintá-la");
+                ui.checkbox(&mut self.ed.settings.smooth_zoom, "Anti-aliasing da visualização")
+                    .on_hover_text("Só muda como a imagem aparece na tela com zoom alto. Não altera a textura nem a exportação.");
                 ui.menu_button(format!("{} Fundo da transparência", icon::CHECKERBOARD), |ui| {
                     for b in CanvasBg::ALL {
                         ui.radio_value(&mut self.ed.settings.canvas_bg, b, b.label());
@@ -791,6 +904,8 @@ impl TexFlowApp {
                     }
                 }
             });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| window_buttons(ui));
         });
     }
 
@@ -949,21 +1064,44 @@ impl eframe::App for TexFlowApp {
 
         if !self.tabs.is_empty() && self.ed.settings.layers_dock == Dock::Floating {
             let mut open = true;
-            egui::Window::new(format!("{} Camadas", icon::STACK))
+            let mut win = egui::Window::new(format!("{} Camadas", icon::STACK))
                 .id(egui::Id::unique("layers-window"))
                 .open(&mut open)
                 .default_pos(ctx.content_rect().right_top() + egui::vec2(-320.0, 130.0))
-                .default_width(280.0)
+                .default_size([290.0, 620.0])
                 .min_width(240.0)
-                .resizable(true)
-                .show(&ctx, |ui| panels::layers_panel(self, ui));
+                .resizable(true);
+            if let Some(p) = self.ed.float_pos.take() {
+                win = win.current_pos(p);
+            }
+            let resp = win.show(&ctx, |ui| panels::layers_panel(self, ui));
             if !open {
                 self.ed.settings.layers_dock = Dock::Right;
+            }
+            // Drag the window to the left or right edge to dock it again.
+            let dragging = resp.as_ref().is_some_and(|r| r.response.dragged()) || (self.ed.dock_drag && ctx.input(|i| i.pointer.primary_down()));
+            let zone = dock_zone(&ctx);
+            if dragging {
+                self.ed.dock_drag = true;
+                draw_dock_zones(&ctx, zone);
+            } else if self.ed.dock_drag {
+                self.ed.dock_drag = false;
+                if let Some(d) = zone {
+                    self.ed.settings.layers_dock = d;
+                }
             }
         }
 
         dialogs::show(self, &ctx);
         self.toasts(&ctx);
+        resize_edges(&ctx);
+
+        // Partial texture uploads of this frame are done.
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            for l in &mut t.doc.layers {
+                l.dirty = None;
+            }
+        }
 
         // Forget textures of layers that no longer exist.
         self.ed.textures.set_smooth(self.ed.settings.smooth_zoom);
@@ -980,6 +1118,104 @@ impl TexFlowApp {
     pub fn confirm_quit(&mut self, ctx: &egui::Context) {
         self.quit_confirmed = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+}
+
+/// Minimize / maximize / close, drawn by TexFlow (the window has no system title bar).
+fn window_buttons(ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    ui.spacing_mut().item_spacing.x = 0.0;
+    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    let btn = |ui: &mut egui::Ui, ic: &str, danger: bool| {
+        let (r, resp) = ui.allocate_exact_size(egui::vec2(44.0, 28.0), egui::Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(r, 6.0, if danger { theme::DANGER } else { theme::SURFACE_HI });
+        }
+        let col = if resp.hovered() && danger { Color32::WHITE } else { theme::TEXT };
+        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, ic, egui::FontId::proportional(15.0), col);
+        resp
+    };
+    if btn(ui, icon::X, true).on_hover_text("Fechar").clicked() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+    let (ic, tip) = if maximized { (icon::CORNERS_IN, "Restaurar") } else { (icon::SQUARE, "Maximizar") };
+    if btn(ui, ic, false).on_hover_text(tip).clicked() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+    }
+    if btn(ui, icon::MINUS, false).on_hover_text("Minimizar").clicked() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    }
+}
+
+/// Without a system frame the window edges must start the resize themselves.
+fn resize_edges(ctx: &egui::Context) {
+    if ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)) {
+        return;
+    }
+    let r = ctx.content_rect();
+    let Some(p) = ctx.input(|i| i.pointer.latest_pos()) else { return };
+    let m = 5.0;
+    let (l, rt, t, b) = (p.x - r.left() < m, r.right() - p.x < m, p.y - r.top() < m, r.bottom() - p.y < m);
+    use egui::ResizeDirection as D;
+    let dir = match (l, rt, t, b) {
+        (true, _, true, _) => Some(D::NorthWest),
+        (_, true, true, _) => Some(D::NorthEast),
+        (true, _, _, true) => Some(D::SouthWest),
+        (_, true, _, true) => Some(D::SouthEast),
+        (true, ..) => Some(D::West),
+        (_, true, ..) => Some(D::East),
+        (_, _, true, _) => Some(D::North),
+        (.., true) => Some(D::South),
+        _ => None,
+    };
+    let Some(dir) = dir else { return };
+    ctx.set_cursor_icon(match dir {
+        D::North | D::South => egui::CursorIcon::ResizeVertical,
+        D::East | D::West => egui::CursorIcon::ResizeHorizontal,
+        D::NorthWest | D::SouthEast => egui::CursorIcon::ResizeNwSe,
+        D::NorthEast | D::SouthWest => egui::CursorIcon::ResizeNeSw,
+    });
+    if ctx.input(|i| i.pointer.primary_pressed()) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+    }
+}
+
+/// Which dock zone the pointer is over while dragging the floating layers window.
+fn dock_zone(ctx: &egui::Context) -> Option<Dock> {
+    let r = ctx.content_rect();
+    let p = ctx.input(|i| i.pointer.latest_pos())?;
+    if p.x > r.right() - 90.0 {
+        Some(Dock::Right)
+    } else if p.x < r.left() + 90.0 {
+        Some(Dock::Left)
+    } else {
+        None
+    }
+}
+
+fn draw_dock_zones(ctx: &egui::Context, hot: Option<Dock>) {
+    let r = ctx.content_rect().shrink2(egui::vec2(0.0, 40.0));
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("dock-zones")));
+    for (d, zone) in [
+        (Dock::Left, egui::Rect::from_min_max(r.left_top(), egui::pos2(r.left() + 280.0, r.bottom()))),
+        (Dock::Right, egui::Rect::from_min_max(egui::pos2(r.right() - 280.0, r.top()), r.right_bottom())),
+    ] {
+        let on = hot == Some(d);
+        let zone = zone.shrink(8.0);
+        painter.rect(
+            zone,
+            12.0,
+            theme::ACCENT.gamma_multiply(if on { 0.28 } else { 0.08 }),
+            egui::Stroke::new(if on { 2.0 } else { 1.0 }, theme::ACCENT.gamma_multiply(if on { 1.0 } else { 0.5 })),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            zone.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("{}\nSoltar para encaixar {}", icon::SIDEBAR_SIMPLE, if d == Dock::Left { "à esquerda" } else { "à direita" }),
+            egui::FontId::proportional(14.0),
+            if on { theme::TEXT } else { theme::TEXT_DIM },
+        );
     }
 }
 

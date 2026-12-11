@@ -96,6 +96,17 @@ pub fn pack_auto(sizes: &[(u32, u32)], padding: u32, min_w: u32, min_h: u32, pow
     (x as u32, max_h, pos)
 }
 
+/// A snap guide line to show while dragging.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Guide {
+    /// Vertical line at x = `pos`, otherwise horizontal at y = `pos`.
+    pub vertical: bool,
+    pub pos: i32,
+    /// Extent along the line.
+    pub from: i32,
+    pub to: i32,
+}
+
 /// Snaps a moving rectangle to nearby edges of other rectangles and of the canvas.
 /// Returns the adjusted top-left position.
 pub fn snap(moving: IRect, targets: &[IRect], threshold: i32) -> (i32, i32) {
@@ -120,29 +131,47 @@ pub fn snap(moving: IRect, targets: &[IRect], threshold: i32) -> (i32, i32) {
     (best_x.map_or(moving.x, |b| b.1), best_y.map_or(moving.y, |b| b.1))
 }
 
+/// Lines where `r`'s edges line up exactly with edges of `targets` (what the snap glued to).
+pub fn aligned_edges(r: IRect, targets: &[IRect]) -> Vec<Guide> {
+    let mut out = Vec::new();
+    for t in targets {
+        for e in [t.x, t.right()] {
+            if r.x == e || r.right() == e {
+                out.push(Guide { vertical: true, pos: e, from: r.y.min(t.y), to: r.bottom().max(t.bottom()) });
+            }
+        }
+        for e in [t.y, t.bottom()] {
+            if r.y == e || r.bottom() == e {
+                out.push(Guide { vertical: false, pos: e, from: r.x.min(t.x), to: r.right().max(t.right()) });
+            }
+        }
+    }
+    out.dedup();
+    out
+}
+
 /// Keeps `desired` from overlapping `others`. When it would overlap, the rectangle slides along
 /// the obstacle or stops touching it; if nothing works it stays at `prev`.
-pub fn resolve_overlap(prev: IRect, desired: IRect, others: &[IRect]) -> IRect {
+/// Also returns the indices of the rectangles that blocked the move.
+pub fn resolve_overlap(prev: IRect, desired: IRect, others: &[IRect]) -> (IRect, Vec<usize>) {
     let free = |r: &IRect| !others.iter().any(|o| o.intersects(r));
     if free(&desired) {
-        return desired;
+        return (desired, Vec::new());
     }
+    let blockers: Vec<usize> = (0..others.len()).filter(|&i| others[i].intersects(&desired)).collect();
     let mut candidates = vec![
         IRect { x: prev.x, ..desired },
         IRect { y: prev.y, ..desired },
     ];
-    for o in others.iter().filter(|o| o.intersects(&desired)) {
+    for o in blockers.iter().map(|&i| &others[i]) {
         candidates.push(IRect { x: o.x - desired.w, ..desired });
         candidates.push(IRect { x: o.right(), ..desired });
         candidates.push(IRect { y: o.y - desired.h, ..desired });
         candidates.push(IRect { y: o.bottom(), ..desired });
     }
     let dist = |r: &IRect| (r.x - desired.x).pow(2) + (r.y - desired.y).pow(2);
-    candidates
-        .into_iter()
-        .filter(free)
-        .min_by_key(dist)
-        .unwrap_or(prev)
+    let r = candidates.into_iter().filter(free).min_by_key(dist).unwrap_or(prev);
+    (r, blockers)
 }
 
 #[cfg(test)]
@@ -175,7 +204,9 @@ mod tests {
         let wall = IRect::new(100, 0, 50, 50);
         let prev = IRect::new(0, 0, 50, 50);
         let desired = IRect::new(70, 0, 50, 50);
-        let r = resolve_overlap(prev, desired, &[wall]);
+        let (r, blockers) = resolve_overlap(prev, desired, &[wall]);
         assert_eq!((r.x, r.y), (50, 0));
+        assert_eq!(blockers, vec![0]);
+        assert!(aligned_edges(r, &[wall]).iter().any(|g| g.vertical && g.pos == 100));
     }
 }

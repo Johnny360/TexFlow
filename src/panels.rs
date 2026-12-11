@@ -5,8 +5,8 @@ use egui_phosphor::regular as icon;
 
 use crate::app::{CanvasBg, Dock, TexFlowApp, Tool, color32};
 use crate::dialogs::Dialog;
-use crate::doc::Layer;
-use crate::theme;
+use crate::doc::{Layer, Target};
+use crate::{theme, widgets};
 
 pub fn tab_strip(app: &mut TexFlowApp, ui: &mut egui::Ui) {
     let mut close = None;
@@ -22,8 +22,8 @@ pub fn tab_strip(app: &mut TexFlowApp, ui: &mut egui::Ui) {
                     .corner_radius(egui::CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 })
                     .inner_margin(egui::Margin { left: 12, right: 6, top: 6, bottom: 6 })
                     .stroke(if active { Stroke::new(1.0, theme::BORDER) } else { Stroke::NONE });
-                let r = frame
-                    .show(ui, |ui| {
+                let r = ui
+                    .scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| frame.show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let col = if active { theme::TEXT } else { theme::TEXT_DIM };
                             ui.label(RichText::new(icon::IMAGE_SQUARE).color(if active { theme::ACCENT } else { col }));
@@ -34,9 +34,8 @@ pub fn tab_strip(app: &mut TexFlowApp, ui: &mut egui::Ui) {
                                 close = Some(i);
                             }
                         });
-                    })
-                    .response
-                    .interact(Sense::click());
+                    }))
+                    .response;
                 if r.clicked() {
                     select = Some(i);
                 }
@@ -93,48 +92,19 @@ pub fn toolbar(app: &mut TexFlowApp, ui: &mut egui::Ui) {
 }
 
 pub fn options_bar(app: &mut TexFlowApp, ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(app.ed.tool.icon()).size(16.0).color(theme::ACCENT));
-        ui.label(RichText::new(app.ed.tool.name()).strong());
-        ui.separator();
-        let s = &mut app.ed.settings;
-        match app.ed.tool {
-            Tool::Move => {
-                ui.toggle_value(&mut s.snap, format!("{} Snap", icon::MAGNET)).on_hover_text("Grudar nas bordas de outras imagens e da tela");
-                ui.toggle_value(&mut s.no_overlap, format!("{} Sem sobreposição", icon::INTERSECT)).on_hover_text("Impede que uma imagem atravesse outra ao arrastar");
-                ui.add_enabled(s.snap, egui::Slider::new(&mut s.snap_distance, 2.0..=40.0).text("distância").suffix(" px"));
-                ui.separator();
-                if ui.button(format!("{} Organizar atlas…", icon::SQUARES_FOUR)).clicked() {
-                    app.dialog = Some(Dialog::atlas());
-                }
-                ui.label(RichText::new("Shift = travar eixo").small().color(theme::TEXT_DIM));
-            }
-            Tool::Brush | Tool::Eraser => {
-                ui.add(egui::Slider::new(&mut s.brush_size, 1.0..=500.0).logarithmic(true).text("tamanho").suffix(" px"));
-                ui.add(egui::Slider::new(&mut s.brush_hardness, 0.0..=1.0).text("dureza"));
-                ui.add(egui::Slider::new(&mut s.brush_flow, 0.01..=1.0).text("fluxo"));
-                let has_mask = app.tabs.get(app.active).and_then(|t| t.doc.active_layer()).is_some_and(|l| l.mask.is_some());
-                ui.add_enabled(has_mask, egui::Checkbox::new(&mut app.ed.edit_mask, "Pintar na máscara"))
-                    .on_hover_text("Branco revela, preto esconde. Adicione uma máscara no painel de camadas.");
-            }
-            Tool::Fill => {
-                ui.add(egui::Slider::new(&mut s.fill_tolerance, 0..=255).text("tolerância"));
-                ui.label(RichText::new("Para preencher tudo: Editar → Preencher com a cor primária").small().color(theme::TEXT_DIM));
-            }
-            Tool::Select => {
-                ui.label(RichText::new("Arraste para selecionar. Ajustes, preenchimento, cópia e seamless respeitam a seleção.").small().color(theme::TEXT_DIM));
-            }
-            Tool::Eyedropper => {
-                ui.label(RichText::new("Clique para pegar a cor da imagem").small().color(theme::TEXT_DIM));
-            }
-            Tool::Hand => {
-                ui.label(RichText::new("Dica: segure Espaço ou o botão do meio com qualquer ferramenta").small().color(theme::TEXT_DIM));
-            }
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    // The view controls on the right keep their place; the tool options get what is left and
+    // are clipped instead of running under them when the window is narrow.
+    let bar = ui.available_rect_before_wrap();
+    let h = ui.spacing().interact_size.y + 4.0;
+    let bar = egui::Rect::from_min_size(bar.min, egui::vec2(bar.width(), h));
+    let right_id = ui.scope_id().with("options-right-w");
+    let right_w = ui.data(|d| d.get_temp::<f32>(right_id)).unwrap_or(320.0);
+    let right_rect = egui::Rect::from_min_max(egui::pos2(bar.right() - right_w, bar.top()), bar.max);
+    let used = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(right_rect).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
             let s = &mut app.ed.settings;
             ui.toggle_value(&mut s.tile_preview, format!("{} Prévia repetida", icon::GRID_FOUR))
-                .on_hover_text("Mostra a textura se repetindo para conferir emendas (T)");
+                .on_hover_text("Mostra a textura se repetindo para conferir emendas (Shift+T)");
             egui::ComboBox::from_id_salt("canvas-bg")
                 .selected_text(format!("{} {}", icon::CHECKERBOARD, s.canvas_bg.label()))
                 .width(190.0)
@@ -145,10 +115,147 @@ pub fn options_bar(app: &mut TexFlowApp, ui: &mut egui::Ui) {
                 })
                 .response
                 .on_hover_text("Fundo mostrado atrás das partes transparentes");
-            ui.toggle_value(&mut s.smooth_zoom, format!("{} Suave", icon::FRAME_CORNERS))
-                .on_hover_text("Zoom suave em vez de pixels aparentes");
-        });
+        })
+        .response
+        .rect;
+    ui.data_mut(|d| d.insert_temp(right_id, used.width()));
+    let left_rect = egui::Rect::from_min_max(bar.min, egui::pos2((bar.right() - right_w - 12.0).max(bar.left()), bar.bottom()));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+        ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
+        ui.spacing_mut().slider_width = 110.0;
+        ui.label(RichText::new(app.ed.tool.icon()).size(16.0).color(theme::ACCENT));
+        ui.label(RichText::new(app.ed.tool.title()).strong());
+        ui.separator();
+        let tool = app.ed.tool;
+        match tool {
+            Tool::Move => {
+                let s = &mut app.ed.settings;
+                ui.toggle_value(&mut s.snap, format!("{} Snap", icon::MAGNET)).on_hover_text("Grudar nas bordas de outras imagens e da tela");
+                ui.toggle_value(&mut s.no_overlap, format!("{} Sem sobreposição", icon::INTERSECT)).on_hover_text("Impede que uma imagem atravesse outra ao arrastar (arraste bem mais longe para pular por cima)");
+                ui.toggle_value(&mut s.show_guides, format!("{} Guias", icon::RULER))
+                    .on_hover_text("Mostra uma linha laranja onde as imagens se encaixam e um cadeado vermelho onde o movimento é bloqueado");
+                ui.add_enabled_ui(s.snap, |ui| {
+                    widgets::slider(ui, &mut s.snap_distance, 2.0..=40.0, |sl| sl.text("distância").suffix(" px"));
+                });
+                ui.separator();
+                let n = app.tab().map_or(0, |t| t.doc.selected_indices().len());
+                if ui.button(format!("{} Organizar atlas…", icon::SQUARES_FOUR)).clicked() {
+                    app.dialog = app.tab().map(|t| Dialog::atlas(&t.doc));
+                }
+                if ui.button(format!("{} Repetir…", icon::REPEAT)).on_hover_text("Clonar a camada ao lado, embaixo ou nos dois sentidos").clicked() {
+                    app.dialog = app.tab().map(|t| Dialog::repeat(&t.doc));
+                }
+                if n > 1 {
+                    ui.label(RichText::new(format!("{n} selecionadas")).color(theme::ACCENT));
+                }
+                widgets::help(ui, "Clique numa imagem para pegá-la e arraste.\nShift+clique: seleciona várias (de camadas diferentes).\nArraste no vazio (ou Ctrl+arraste): seleciona com um retângulo.\nShift enquanto arrasta: trava o eixo.\n\nSnap: gruda nas bordas (linha laranja).\nSem sobreposição: impede atravessar outra imagem (cadeado vermelho); arraste bem mais longe para pular por cima.");
+            }
+            Tool::Transform => transform_options(app, ui),
+            Tool::Brush | Tool::Eraser => {
+                let s = &mut app.ed.settings;
+                widgets::slider_log(ui, &mut s.brush_size, 1.0..=500.0, |sl| sl.text("tamanho").suffix(" px"));
+                widgets::slider(ui, &mut s.brush_hardness, 0.0..=1.0, |sl| sl.text("dureza"));
+                widgets::slider(ui, &mut s.brush_flow, 0.01..=1.0, |sl| sl.text("fluxo"));
+                ui.separator();
+                target_picker(app, ui);
+            }
+            Tool::Fill => {
+                ui.add(egui::Slider::new(&mut app.ed.settings.fill_tolerance, 0..=255).text("tolerância"));
+                ui.separator();
+                target_picker(app, ui);
+            }
+            Tool::Select => {
+                widgets::help(ui, "Arraste para selecionar.\nShift: soma à seleção · Alt: subtrai.\nClique fora: desmarca (ou Ctrl+D).\n\nAjustes, preenchimento, cópia, seamless e máscaras respeitam a seleção.");
+            }
+            Tool::Lasso => {
+                widgets::help(ui, "Clique os pontos em volta da área (ou arraste à mão livre).\nFeche clicando no 1º ponto, com duplo clique ou Enter.\nBackspace: desfaz o último ponto · Esc: cancela.\nShift: soma à seleção · Alt: subtrai.\n\nDepois use \"Novo ajuste na seleção\" para ajustar só aquela área.");
+            }
+            Tool::Eyedropper => {
+                widgets::help(ui, "Clique (ou arraste) na imagem para pegar a cor primária.");
+            }
+            Tool::Hand => {
+                widgets::help(ui, "Arraste para navegar.\nCom qualquer ferramenta: segure Espaço ou o botão do meio do mouse.\nRoda do mouse: zoom · Ctrl+0: enquadrar · Ctrl+1: 100%.");
+            }
+        }
     });
+    ui.allocate_rect(bar, egui::Sense::hover());
+}
+
+/// "Pintando em: pixels / máscara…" for the brush, eraser and bucket.
+fn target_picker(app: &mut TexFlowApp, ui: &mut egui::Ui) {
+    let Some(l) = app.tabs.get(app.active).and_then(|t| t.doc.active_layer()) else { return };
+    let mut options = vec![(Target::Pixels, format!("{} Pixels da camada", icon::IMAGE))];
+    if l.mask.is_some() {
+        options.push((Target::LayerMask, format!("{} Máscara da camada", icon::CIRCLE_HALF)));
+    }
+    for a in &l.adjustments {
+        options.push((Target::AdjustmentMask(a.id), format!("{} Máscara de \"{}\"", icon::SLIDERS_HORIZONTAL, a.name)));
+    }
+    if !options.iter().any(|(t, _)| *t == app.ed.target) {
+        app.ed.target = Target::Pixels;
+    }
+    let current = options.iter().find(|(t, _)| *t == app.ed.target).map(|(_, n)| n.clone()).unwrap_or_default();
+    ui.label("Pintar em");
+    egui::ComboBox::from_id_salt("paint-target").selected_text(current).width(230.0).show_ui(ui, |ui| {
+        for (t, name) in options {
+            ui.selectable_value(&mut app.ed.target, t, name);
+        }
+    });
+    widgets::help(ui, "Pixels: pinta a imagem.\nMáscara: o pincel branco mostra/aplica, a borracha (ou preto) esconde/remove.\nO balde numa máscara preenche a seleção inteira.\n\nA máscara pintada aparece em vermelho no canvas.");
+}
+
+fn transform_options(app: &mut TexFlowApp, ui: &mut egui::Ui) {
+    let Some(t) = &mut app.ed.transform else {
+        ui.label(RichText::new("Escolha uma camada destravada").color(theme::TEXT_DIM));
+        return;
+    };
+    let p = &mut t.place;
+    let (w0, h0) = (t.start.w, t.start.h);
+    let mut w = p.w;
+    let mut h = p.h;
+    let mut pct = p.w / w0.max(1.0) * 100.0;
+    let mut deg = p.angle.to_degrees();
+    let rw = ui.add(egui::DragValue::new(&mut w).range(1.0..=16384.0).prefix("L ").suffix(" px").speed(1.0));
+    let lock = &mut app.ed.settings.transform_keep_ratio;
+    let rl = ui.add(egui::Button::new(if *lock { icon::LINK } else { icon::LINK_BREAK }).selected(*lock).frame(false)).on_hover_text("Manter proporção (também ao arrastar os cantos)");
+    if rl.clicked() {
+        *lock = !*lock;
+    }
+    let rh = ui.add(egui::DragValue::new(&mut h).range(1.0..=16384.0).prefix("A ").suffix(" px").speed(1.0));
+    let rp = ui.add(egui::DragValue::new(&mut pct).range(1.0..=10000.0).suffix(" %").speed(0.5));
+    let ra = ui.add(egui::DragValue::new(&mut deg).range(-360.0..=360.0).suffix("°").speed(0.5).max_decimals(1));
+    if rw.changed() {
+        if *lock {
+            h = (w * h0 / w0).round();
+        }
+        p.w = w.round().max(1.0);
+        p.h = h.round().max(1.0);
+    }
+    if rh.changed() {
+        if *lock {
+            w = (h * w0 / h0).round();
+        }
+        p.w = w.round().max(1.0);
+        p.h = h.round().max(1.0);
+    }
+    if rp.changed() {
+        p.w = (w0 * pct / 100.0).round().max(1.0);
+        p.h = (h0 * pct / 100.0).round().max(1.0);
+    }
+    if ra.changed() {
+        p.angle = deg.to_radians();
+    }
+    let changed = t.place != t.start;
+    ui.separator();
+    if ui.add_enabled(changed, egui::Button::new(format!("{} Aplicar", icon::CHECK_CIRCLE))).on_hover_text("Enter").clicked() {
+        if let Some(tab) = app.tabs.get_mut(app.active) {
+            crate::canvas::commit_transform(&mut tab.doc, &mut app.ed);
+        }
+    }
+    if ui.add_enabled(changed, egui::Button::new("Cancelar")).on_hover_text("Esc").clicked() {
+        crate::canvas::cancel_transform(&mut app.ed);
+    }
+    widgets::help(ui, "Arraste os cantos ou lados para mudar o tamanho.\nShift: mantém a proporção.\nCtrl ou Alt: muda a partir do centro.\nArraste por fora da caixa para girar (Shift = passos de 15°).\nArraste por dentro para mover.\n\nEnter aplica · Esc cancela · trocar de ferramenta também aplica.");
 }
 
 pub fn status_bar(app: &mut TexFlowApp, ui: &mut egui::Ui) {
@@ -214,11 +321,37 @@ pub fn welcome(ui: &mut egui::Ui) -> Option<WelcomeAction> {
 }
 
 enum LayerAction {
-    Select(usize),
+    Select(usize, bool),
     ToggleVisible(usize),
     ToggleLock(usize),
     StartRename(usize),
     FinishRename(usize, String),
+    Target(usize, Target),
+    ToggleAdjVisible(usize, u64),
+    OpenAdj(usize, u64),
+    DeleteAdj(usize, u64),
+}
+
+/// Thumbnail of a layer or mask, `selected` draws the "being edited" ring.
+fn thumb(ui: &mut egui::Ui, tex: Option<egui::TextureId>, aspect: f32, mask: bool, selected: bool, tip: &str) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+    let p = ui.painter();
+    p.rect_filled(r, 4.0, if mask { Color32::WHITE } else { Color32::from_gray(0x33) });
+    let size = if aspect >= 1.0 { vec2(32.0, 32.0 / aspect) } else { vec2(32.0 * aspect, 32.0) };
+    let img_r = egui::Rect::from_center_size(r.center(), size);
+    if let Some(t) = tex {
+        p.image(t, img_r, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), if mask { Color32::BLACK } else { Color32::WHITE });
+    }
+    if selected {
+        p.rect_stroke(r.expand(1.5), 5.0, Stroke::new(2.0, theme::ACCENT), egui::StrokeKind::Outside);
+    } else if resp.hovered() {
+        p.rect_stroke(r, 4.0, Stroke::new(1.0, theme::TEXT_DIM), egui::StrokeKind::Outside);
+    }
+    resp.on_hover_text(tip)
+}
+
+fn small_icon(ui: &mut egui::Ui, ic: &str, col: Color32, tip: &str) -> bool {
+    ui.add(egui::Button::new(RichText::new(ic).color(col)).frame(false).min_size(vec2(20.0, 20.0))).on_hover_text(tip).clicked()
 }
 
 pub fn layers_panel(app: &mut TexFlowApp, ui: &mut egui::Ui) {
@@ -227,6 +360,20 @@ pub fn layers_panel(app: &mut TexFlowApp, ui: &mut egui::Ui) {
     let doc = &mut tab.doc;
 
     ui.horizontal(|ui| {
+        // Grip: drag it out to make the panel float.
+        let dock = app.ed.settings.layers_dock;
+        if dock != Dock::Floating {
+            let g = ui.add(egui::Label::new(RichText::new(icon::DOTS_SIX_VERTICAL).color(theme::TEXT_DIM)).sense(Sense::drag()));
+            if g.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            let g = g.on_hover_text("Arraste para destacar o painel");
+            if g.dragged() && g.drag_delta().length() > 0.0 && ctx.input(|i| i.pointer.press_origin().zip(i.pointer.latest_pos()).is_some_and(|(a, b)| a.distance(b) > 30.0)) {
+                app.ed.settings.layers_dock = Dock::Floating;
+                app.ed.float_pos = ctx.pointer_latest_pos().map(|p| p - vec2(40.0, 14.0));
+                app.ed.dock_drag = true;
+            }
+        }
         theme::section(ui, "Camadas");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let dock = &mut app.ed.settings.layers_dock;
@@ -254,6 +401,7 @@ pub fn layers_panel(app: &mut TexFlowApp, ui: &mut egui::Ui) {
             doc.checkpoint("Nova camada");
             let name = doc.next_layer_name("Camada");
             doc.add_layer(Layer::filled(name, doc.width, doc.height, [0, 0, 0, 0]));
+            doc.selected.clear();
         }
         if b(ui, icon::COPY_SIMPLE, "Duplicar (Ctrl+J)") {
             if let Some(l) = doc.active_layer().cloned() {
@@ -263,6 +411,7 @@ pub fn layers_panel(app: &mut TexFlowApp, ui: &mut egui::Ui) {
                 c.name = format!("{} cópia", c.name);
                 c.touch();
                 doc.add_layer(c);
+                doc.selected.clear();
             }
         }
         if b(ui, icon::ARROW_UP, "Subir") && doc.active + 1 < doc.layers.len() {
@@ -278,89 +427,146 @@ pub fn layers_panel(app: &mut TexFlowApp, ui: &mut egui::Ui) {
         if b(ui, icon::STACK, "Mesclar com a de baixo") && doc.active > 0 {
             merge_down(doc);
         }
-        if b(ui, icon::TRASH, "Excluir camada") && !doc.layers.is_empty() {
+        let n = doc.selected_indices().len();
+        let tip = if n > 1 { format!("Excluir as {n} camadas selecionadas") } else { "Excluir camada".to_owned() };
+        if b(ui, icon::TRASH, &tip) && !doc.layers.is_empty() {
             doc.checkpoint("Excluir camada");
-            doc.layers.remove(doc.active);
-            doc.active = doc.active.min(doc.layers.len().saturating_sub(1));
+            let idx = doc.selected_indices();
+            for &i in idx.iter().rev() {
+                doc.layers.remove(i);
+            }
+            doc.selected.clear();
+            doc.active = idx[0].min(doc.layers.len().saturating_sub(1));
         }
     });
     ui.add_space(4.0);
 
+    // ---- the list (fixed height, adjustable with the splitter below it)
     let mut action = None;
-    let list_h = (ui.available_height() * 0.55).max(160.0);
-    egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+    let list_h = app.ed.settings.layer_list_height.clamp(80.0, (ui.available_height() - 120.0).max(80.0));
+    let target = app.ed.target;
+    egui::ScrollArea::vertical().id_salt("layer-list").max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
         // Top layer first, like every image editor.
         for i in (0..doc.layers.len()).rev() {
             let active = i == doc.active;
-            let tex = app.ed.textures.layer(&ctx, &mut doc.layers[i]);
+            let selected = doc.is_selected(i);
+            let tex = app.ed.textures.layer(&ctx, &doc.layers[i]);
+            let mask_tex = app.ed.textures.mask(&ctx, &doc.layers[i], Target::LayerMask);
             let l = &doc.layers[i];
-            let fill = if active { theme::ACCENT_DIM } else { theme::SURFACE };
-            let resp = egui::Frame::new()
-                .fill(fill)
-                .corner_radius(8)
-                .inner_margin(egui::Margin::symmetric(6, 4))
-                .stroke(if active { Stroke::new(1.0, theme::ACCENT) } else { Stroke::NONE })
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let eye = if l.visible { icon::EYE } else { icon::EYE_SLASH };
-                        if ui.add(egui::Button::new(eye).frame(false)).on_hover_text("Mostrar/ocultar").clicked() {
-                            action = Some(LayerAction::ToggleVisible(i));
-                        }
-                        // Thumbnail on a checkerboard.
-                        let (r, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
-                        ui.painter().rect_filled(r, 4.0, Color32::from_gray(0x33));
-                        let aspect = l.width() as f32 / l.height().max(1) as f32;
-                        let size = if aspect >= 1.0 { vec2(34.0, 34.0 / aspect) } else { vec2(34.0 * aspect, 34.0) };
-                        let img_r = egui::Rect::from_center_size(r.center(), size);
-                        ui.painter().image(tex, img_r, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
-                        if l.mask.is_some() {
-                            ui.label(RichText::new(icon::CIRCLE_HALF).color(theme::TEXT_DIM)).on_hover_text("Tem máscara");
-                        }
-
-                        let renaming = matches!(&app.ed.renaming, Some((id, _)) if *id == l.id);
-                        if renaming {
-                            if let Some((_, name)) = &mut app.ed.renaming {
-                                let r = ui.add(egui::TextEdit::singleline(name).desired_width(110.0));
-                                r.request_focus();
-                                if r.lost_focus() {
-                                    action = Some(LayerAction::FinishRename(i, name.trim().to_owned()));
+            let aspect = l.width() as f32 / l.height().max(1) as f32;
+            let fill = if active { theme::ACCENT_DIM } else if selected { Color32::from_rgb(0x2B, 0x27, 0x45) } else { theme::SURFACE };
+            // The row senses clicks *below* its buttons, so the eye and the lock keep working.
+            let row = ui.scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| {
+                egui::Frame::new()
+                    .fill(fill)
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::symmetric(6, 4))
+                    .stroke(if active { Stroke::new(1.0, theme::ACCENT) } else { Stroke::NONE })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (eye, col) = if l.visible { (icon::EYE, theme::TEXT) } else { (icon::EYE_SLASH, theme::TEXT_DIM) };
+                            if small_icon(ui, eye, col, "Mostrar/ocultar") {
+                                action = Some(LayerAction::ToggleVisible(i));
+                            }
+                            let editing_pixels = active && target == Target::Pixels && l.mask.is_some();
+                            if thumb(ui, Some(tex), aspect, false, editing_pixels, "Pintar nos pixels").clicked() {
+                                action = Some(LayerAction::Target(i, Target::Pixels));
+                            }
+                            if l.mask.is_some() {
+                                let editing = active && target == Target::LayerMask;
+                                if thumb(ui, mask_tex, aspect, true, editing, "Máscara da camada — clique para pintá-la").clicked() {
+                                    action = Some(LayerAction::Target(i, Target::LayerMask));
                                 }
                             }
-                        } else {
-                            let col = if l.visible { theme::TEXT } else { theme::TEXT_DIM };
-                            let r = ui.add(egui::Label::new(RichText::new(&l.name).color(col)).truncate().sense(Sense::click()));
-                            if r.double_clicked() {
-                                action = Some(LayerAction::StartRename(i));
-                            } else if r.clicked() {
-                                action = Some(LayerAction::Select(i));
+                            let renaming = matches!(&app.ed.renaming, Some((id, _)) if *id == l.id);
+                            if renaming {
+                                if let Some((_, name)) = &mut app.ed.renaming {
+                                    let r = ui.add(egui::TextEdit::singleline(name).desired_width(100.0));
+                                    r.request_focus();
+                                    if r.lost_focus() {
+                                        action = Some(LayerAction::FinishRename(i, name.trim().to_owned()));
+                                    }
+                                }
+                            } else {
+                                let col = if l.visible { theme::TEXT } else { theme::TEXT_DIM };
+                                let r = ui.add(egui::Label::new(RichText::new(&l.name).color(col)).truncate().selectable(false).sense(Sense::click()));
+                                if r.double_clicked() {
+                                    action = Some(LayerAction::StartRename(i));
+                                } else if r.clicked() {
+                                    let add = ui.input(|i| i.modifiers.shift || i.modifiers.command);
+                                    action = Some(LayerAction::Select(i, add));
+                                }
                             }
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let lock = if l.locked { icon::LOCK } else { icon::LOCK_OPEN };
-                            let col = if l.locked { theme::ACCENT } else { theme::TEXT_DIM };
-                            if ui.add(egui::Button::new(RichText::new(lock).color(col)).frame(false)).on_hover_text("Travar camada").clicked() {
-                                action = Some(LayerAction::ToggleLock(i));
-                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let (lock, col) = if l.locked { (icon::LOCK, theme::WARN) } else { (icon::LOCK_OPEN, theme::TEXT_DIM) };
+                                if small_icon(ui, lock, col, if l.locked { "Destravar camada" } else { "Travar camada (impede mover e pintar)" }) {
+                                    action = Some(LayerAction::ToggleLock(i));
+                                }
+                            });
                         });
                     });
-                })
-                .response
-                .interact(Sense::click());
-            if resp.clicked() && action.is_none() {
-                action = Some(LayerAction::Select(i));
+            });
+            if row.response.clicked() && action.is_none() {
+                let add = ui.input(|i| i.modifiers.shift || i.modifiers.command);
+                action = Some(LayerAction::Select(i, add));
+            }
+            // Adjustment entries, indented under their layer.
+            for a in &l.adjustments {
+                let open = app.ed.adj_open == Some(a.id);
+                let editing = active && target == Target::AdjustmentMask(a.id);
+                let r = ui.scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| {
+                    egui::Frame::new()
+                        .fill(if open { theme::SURFACE_HI } else { theme::PANEL })
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin { left: 22, right: 6, top: 2, bottom: 2 })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let (eye, col) = if a.visible { (icon::EYE, theme::TEXT) } else { (icon::EYE_SLASH, theme::TEXT_DIM) };
+                                if small_icon(ui, eye, col, "Ligar/desligar o ajuste") {
+                                    action = Some(LayerAction::ToggleAdjVisible(i, a.id));
+                                }
+                                ui.label(RichText::new(icon::SLIDERS_HORIZONTAL).color(theme::ACCENT));
+                                let mtex = app.ed.textures.mask(&ctx, l, Target::AdjustmentMask(a.id));
+                                let tip = if a.mask.is_some() { "Máscara do ajuste — clique para pintar onde ele age" } else { "Age na camada toda — clique para pintar uma máscara" };
+                                let tr = thumb(ui, mtex.or(None), aspect, true, editing, tip);
+                                if tr.clicked() {
+                                    action = Some(LayerAction::Target(i, Target::AdjustmentMask(a.id)));
+                                }
+                                ui.add(egui::Label::new(RichText::new(&a.name).small()).truncate().selectable(false));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if small_icon(ui, icon::X, theme::TEXT_DIM, "Excluir ajuste") {
+                                        action = Some(LayerAction::DeleteAdj(i, a.id));
+                                    }
+                                });
+                            });
+                        });
+                });
+                if r.response.clicked() && action.is_none() {
+                    action = Some(LayerAction::OpenAdj(i, a.id));
+                }
             }
             ui.add_space(3.0);
         }
     });
 
     match action {
-        Some(LayerAction::Select(i)) => doc.active = i,
+        Some(LayerAction::Select(i, add)) => {
+            if add && doc.is_selected(i) && doc.selected_indices().len() > 1 {
+                doc.deselect_layer(i);
+            } else {
+                doc.select_layer(i, add);
+            }
+        }
         Some(LayerAction::ToggleVisible(i)) => {
             doc.checkpoint("Visibilidade");
             doc.layers[i].visible = !doc.layers[i].visible;
         }
-        Some(LayerAction::ToggleLock(i)) => doc.layers[i].locked = !doc.layers[i].locked,
+        Some(LayerAction::ToggleLock(i)) => {
+            doc.checkpoint("Travar camada");
+            doc.layers[i].locked = !doc.layers[i].locked;
+        }
         Some(LayerAction::FinishRename(i, new)) => {
             app.ed.renaming = None;
             if !new.is_empty() && new != doc.layers[i].name {
@@ -369,22 +575,85 @@ pub fn layers_panel(app: &mut TexFlowApp, ui: &mut egui::Ui) {
             }
         }
         Some(LayerAction::StartRename(i)) => {
-            doc.active = i;
+            doc.select_layer(i, false);
             app.ed.renaming = Some((doc.layers[i].id, doc.layers[i].name.clone()));
+        }
+        Some(LayerAction::Target(i, t)) => {
+            doc.select_layer(i, false);
+            app.ed.target = t;
+            if let Target::AdjustmentMask(id) = t {
+                app.ed.adj_open = Some(id);
+            }
+            if t != Target::Pixels && !matches!(app.ed.tool, Tool::Brush | Tool::Eraser | Tool::Fill) {
+                app.ed.tool = Tool::Brush;
+            }
+        }
+        Some(LayerAction::ToggleAdjVisible(i, id)) => {
+            doc.checkpoint("Ligar/desligar ajuste");
+            if let Some(a) = doc.layers[i].adjustment_mut(id) {
+                a.visible = !a.visible;
+            }
+            doc.layers[i].touch();
+        }
+        Some(LayerAction::OpenAdj(i, id)) => {
+            doc.select_layer(i, false);
+            app.ed.adj_open = if app.ed.adj_open == Some(id) { None } else { Some(id) };
+        }
+        Some(LayerAction::DeleteAdj(i, id)) => {
+            doc.checkpoint("Excluir ajuste");
+            doc.layers[i].adjustments.retain(|a| a.id != id);
+            doc.layers[i].touch();
+            if app.ed.target == Target::AdjustmentMask(id) {
+                app.ed.target = Target::Pixels;
+            }
         }
         None => {}
     }
 
-    ui.add_space(8.0);
-    ui.separator();
-    theme::section(ui, "Propriedades");
+    // ---- splitter between the list and the properties
+    let (sr, sresp) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::drag());
+    let hot = sresp.hovered() || sresp.dragged();
+    if hot {
+        ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    ui.painter().line_segment(
+        [sr.left_center() + vec2(0.0, 0.0), sr.right_center()],
+        Stroke::new(if hot { 2.0 } else { 1.0 }, if hot { theme::ACCENT } else { theme::BORDER }),
+    );
+    ui.painter().text(sr.center(), egui::Align2::CENTER_CENTER, icon::DOTS_THREE, egui::FontId::proportional(12.0), theme::TEXT_DIM);
+    if sresp.dragged() {
+        app.ed.settings.layer_list_height = (list_h + sresp.drag_delta().y).max(80.0);
+    }
+    let sresp = sresp.on_hover_text("Arraste para mudar a altura da lista");
+    if sresp.double_clicked() {
+        app.ed.settings.layer_list_height = 260.0;
+    }
+
+    egui::ScrollArea::vertical().id_salt("layer-props").auto_shrink([false, false]).show(ui, |ui| properties(app, ui));
+}
+
+/// Selection as a mask over a layer (layer pixels).
+fn selection_mask(sel: &Option<crate::doc::Selection>, l: &Layer) -> Option<image::GrayImage> {
+    sel.as_ref()?;
+    let w = crate::app::layer_weight(sel, l.x, l.y);
+    Some(image::GrayImage::from_fn(l.width(), l.height(), |x, y| image::Luma([(w(x, y) * 255.0).round() as u8])))
+}
+
+fn properties(app: &mut TexFlowApp, ui: &mut egui::Ui) {
+    let Some(tab) = app.tabs.get_mut(app.active) else { return };
+    let doc = &mut tab.doc;
     let Some(l) = doc.layers.get(doc.active) else { return };
+    theme::section(ui, "Propriedades");
+    let n_sel = doc.selected_indices().len();
+    if n_sel > 1 {
+        ui.label(RichText::new(format!("{n_sel} camadas selecionadas")).small().color(theme::ACCENT));
+    }
     let mut opacity = l.opacity * 100.0;
     let (mut x, mut y) = (l.x, l.y);
     let has_mask = l.mask.is_some();
     egui::Grid::new("layer-props").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
         ui.label("Opacidade");
-        let r = ui.add(egui::Slider::new(&mut opacity, 0.0..=100.0).suffix("%"));
+        let r = widgets::slider(ui, &mut opacity, 0.0..=100.0, |s| s.suffix("%"));
         if r.drag_started() || (r.changed() && !r.dragged()) {
             doc.checkpoint("Opacidade");
         }
@@ -405,31 +674,43 @@ pub fn layers_panel(app: &mut TexFlowApp, ui: &mut egui::Ui) {
             }
         });
         ui.end_row();
+        ui.label("Tamanho");
+        ui.horizontal(|ui| {
+            let l = &doc.layers[doc.active];
+            ui.label(RichText::new(format!("{} × {} px", l.width(), l.height())).color(theme::TEXT_DIM));
+            if ui.small_button(format!("{} Transformar", icon::BOUNDING_BOX)).on_hover_text("Escala e rotação (T)").clicked() {
+                app.ed.tool = Tool::Transform;
+            }
+        });
+        ui.end_row();
     });
 
-    ui.add_space(6.0);
-    theme::section(ui, "Máscara da camada");
+    // ---- layer mask
+    ui.add_space(8.0);
+    widgets::section(ui, "Máscara da camada", "Esconde partes da camada sem apagar os pixels.\nBranco = visível, preto = escondido.\n\nCom uma seleção ativa, a máscara já nasce com a forma da seleção.\nClique na miniatura da máscara (na lista de camadas) para pintá-la.");
     ui.horizontal_wrapped(|ui| {
         if !has_mask {
-            if ui.button(format!("{} Adicionar máscara", icon::CIRCLE_HALF)).on_hover_text("Esconde partes da camada sem apagar pixels").clicked() {
+            let from_sel = doc.selection.is_some();
+            let label = if from_sel { "Adicionar (da seleção)" } else { "Adicionar máscara" };
+            if ui.button(format!("{} {label}", icon::CIRCLE_HALF)).clicked() {
                 doc.checkpoint("Adicionar máscara");
+                let sel = doc.selection.clone();
                 let l = &mut doc.layers[doc.active];
-                l.mask = Some(std::sync::Arc::new(image::GrayImage::from_pixel(l.width(), l.height(), image::Luma([255]))));
+                let m = selection_mask(&sel, l).unwrap_or_else(|| image::GrayImage::from_pixel(l.width(), l.height(), image::Luma([255])));
+                l.mask = Some(std::sync::Arc::new(m));
                 l.touch();
-                app.ed.edit_mask = true;
+                app.ed.target = Target::LayerMask;
+                if !matches!(app.ed.tool, Tool::Brush | Tool::Eraser | Tool::Fill) {
+                    app.ed.tool = Tool::Brush;
+                }
             }
         } else {
-            ui.checkbox(&mut app.ed.edit_mask, "Pintar na máscara");
-            if ui.button("Aplicar").on_hover_text("Grava a máscara no alpha e remove a máscara").clicked() {
-                doc.checkpoint("Aplicar máscara");
-                let l = &mut doc.layers[doc.active];
-                if let Some(m) = l.mask.take() {
-                    for (x, y, p) in l.image_mut().enumerate_pixels_mut() {
-                        p.0[3] = (p.0[3] as u32 * m.get_pixel(x, y).0[0] as u32 / 255) as u8;
-                    }
+            let mut painting = app.ed.target == Target::LayerMask;
+            if ui.toggle_value(&mut painting, format!("{} Pintar", icon::PAINT_BRUSH)).clicked() {
+                app.ed.target = if painting { Target::LayerMask } else { Target::Pixels };
+                if painting && !matches!(app.ed.tool, Tool::Brush | Tool::Eraser | Tool::Fill) {
+                    app.ed.tool = Tool::Brush;
                 }
-                l.touch();
-                app.ed.edit_mask = false;
             }
             if ui.button("Inverter").clicked() {
                 doc.checkpoint("Inverter máscara");
@@ -441,20 +722,125 @@ pub fn layers_panel(app: &mut TexFlowApp, ui: &mut egui::Ui) {
                 }
                 l.touch();
             }
+            if ui.button("Aplicar").on_hover_text("Grava a máscara no alpha e remove a máscara").clicked() {
+                doc.checkpoint("Aplicar máscara");
+                let l = &mut doc.layers[doc.active];
+                if let Some(m) = l.mask.take() {
+                    for (x, y, p) in l.image_mut().enumerate_pixels_mut() {
+                        p.0[3] = (p.0[3] as u32 * m.get_pixel(x, y).0[0] as u32 / 255) as u8;
+                    }
+                }
+                l.touch();
+                app.ed.target = Target::Pixels;
+            }
             if ui.button(RichText::new("Remover").color(theme::DANGER)).clicked() {
                 doc.checkpoint("Remover máscara");
                 let l = &mut doc.layers[doc.active];
                 l.mask = None;
                 l.touch();
-                app.ed.edit_mask = false;
+                app.ed.target = Target::Pixels;
             }
         }
     });
 
+    // ---- non-destructive adjustments
+    ui.add_space(8.0);
+    widgets::section(ui, "Ajustes da camada", "Brilho, cor, saturação… sem estragar os pixels: dá para mudar ou apagar depois.\n\nCada ajuste tem a sua própria máscara. Exemplo num atlas de vegetação:\n1. Selecione uma árvore com o laço (L).\n2. \"Novo ajuste na seleção\" e mexa nos valores.\n3. Selecione outra árvore e crie outro ajuste.\n\nClique na miniatura branca do ajuste para pintar onde ele age.");
+    ui.horizontal_wrapped(|ui| {
+        let from_sel = doc.selection.is_some();
+        let label = if from_sel { "Novo ajuste na seleção" } else { "Novo ajuste" };
+        if ui.button(format!("{} {label}", icon::PLUS)).clicked() {
+            doc.checkpoint("Novo ajuste");
+            let sel = doc.selection.clone();
+            let l = &mut doc.layers[doc.active];
+            let a = crate::doc::Adjustment::new(format!("Ajuste {}", l.adjustments.len() + 1), selection_mask(&sel, l));
+            app.ed.adj_open = Some(a.id);
+            l.adjustments.push(a);
+            l.touch();
+        }
+    });
+    let open = app.ed.adj_open.and_then(|id| doc.layers[doc.active].adjustment(id).map(|a| (id, a.name.clone(), a.params, a.mask.is_some())));
+    if let Some((id, mut name, mut params, has_mask)) = open {
+        theme::card().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icon::SLIDERS_HORIZONTAL).color(theme::ACCENT));
+                if ui.add(egui::TextEdit::singleline(&mut name).desired_width(150.0)).changed() {
+                    if let Some(a) = doc.layers[doc.active].adjustment_mut(id) {
+                        a.name = name.clone();
+                    }
+                }
+            });
+            if crate::dialogs::adjustment_sliders(ui, id, &mut params) {
+                if doc.undo_label() != Some("Editar ajuste") {
+                    doc.checkpoint("Editar ajuste");
+                }
+                let l = &mut doc.layers[doc.active];
+                if let Some(a) = l.adjustment_mut(id) {
+                    a.params = params;
+                }
+                l.touch();
+            }
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let mut painting = app.ed.target == Target::AdjustmentMask(id);
+                if ui.toggle_value(&mut painting, format!("{} Pintar máscara", icon::PAINT_BRUSH)).clicked() {
+                    app.ed.target = if painting { Target::AdjustmentMask(id) } else { Target::Pixels };
+                    if painting && !matches!(app.ed.tool, Tool::Brush | Tool::Eraser | Tool::Fill) {
+                        app.ed.tool = Tool::Brush;
+                    }
+                }
+                if ui.add_enabled(doc.selection.is_some(), egui::Button::new("Máscara = seleção")).on_disabled_hover_text("Faça uma seleção primeiro").clicked() {
+                    doc.checkpoint("Máscara do ajuste");
+                    let sel = doc.selection.clone();
+                    let l = &mut doc.layers[doc.active];
+                    let m = selection_mask(&sel, l);
+                    if let Some(a) = l.adjustment_mut(id) {
+                        a.mask = m.map(std::sync::Arc::new);
+                    }
+                    l.touch();
+                }
+                if ui.add_enabled(has_mask, egui::Button::new("Inverter")).clicked() {
+                    doc.checkpoint("Inverter máscara");
+                    let l = &mut doc.layers[doc.active];
+                    if let Some(m) = l.target_mask_mut(Target::AdjustmentMask(id)) {
+                        for p in m.pixels_mut() {
+                            p.0[0] = 255 - p.0[0];
+                        }
+                    }
+                    l.touch();
+                }
+                if ui.add_enabled(has_mask, egui::Button::new("Camada toda")).on_hover_text("Remove a máscara: o ajuste vale para a camada inteira").clicked() {
+                    doc.checkpoint("Máscara do ajuste");
+                    let l = &mut doc.layers[doc.active];
+                    if let Some(a) = l.adjustment_mut(id) {
+                        a.mask = None;
+                    }
+                    l.touch();
+                }
+                if ui.button("Mesclar nos pixels").on_hover_text("Grava o ajuste na imagem e remove-o da lista").clicked() {
+                    doc.checkpoint("Mesclar ajuste");
+                    let l = &mut doc.layers[doc.active];
+                    if let Some(pos) = l.adjustments.iter().position(|a| a.id == id) {
+                        let a = l.adjustments.remove(pos);
+                        if a.visible {
+                            let w = |x: u32, y: u32| a.mask.as_ref().map_or(1.0, |m| m.get_pixel(x, y).0[0] as f32 / 255.0);
+                            a.params.apply(l.image_mut(), &w);
+                        }
+                    }
+                    l.touch();
+                    app.ed.adj_open = None;
+                    if app.ed.target == Target::AdjustmentMask(id) {
+                        app.ed.target = Target::Pixels;
+                    }
+                }
+            });
+        });
+    }
+
     ui.add_space(10.0);
     theme::section(ui, "Ações rápidas");
     ui.horizontal_wrapped(|ui| {
-        if ui.button(format!("{} Ajustes", icon::SLIDERS_HORIZONTAL)).clicked() {
+        if ui.button(format!("{} Ajustes…", icon::SLIDERS_HORIZONTAL)).clicked() {
             app.dialog = crate::dialogs::open_adjust(app);
             return;
         }
@@ -464,6 +850,10 @@ pub fn layers_panel(app: &mut TexFlowApp, ui: &mut egui::Ui) {
         }
         if ui.button(format!("{} Seamless", icon::INFINITY)).clicked() {
             app.dialog = crate::dialogs::open_seamless(app);
+            return;
+        }
+        if ui.button(format!("{} Repetir", icon::REPEAT)).clicked() {
+            app.dialog = app.tab().map(|t| Dialog::repeat(&t.doc));
             return;
         }
         if ui.button(format!("{} Alpha → camada", icon::DROP)).on_hover_text("Cria uma camada em tons de cinza com o canal alpha").clicked() {
