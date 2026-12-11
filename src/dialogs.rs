@@ -685,7 +685,11 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
                         ui.selectable_value(&mut st.axis, Axis::Both, format!("{} Os dois (tile)", icon::GRID_FOUR));
                     });
                     ui.end_row();
-                    ui.label("Quantidade");
+                    // Label at the top of its row, next to the first option.
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.add_space(2.0);
+                        ui.add(egui::Label::new("Quantidade").extend());
+                    });
                     ui.vertical(|ui| {
                         ui.radio_value(&mut st.fill_canvas, true, "Até preencher a tela");
                         ui.horizontal(|ui| {
@@ -726,14 +730,17 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
                             continue;
                         }
                         let (w, h) = (l.width(), l.height());
-                        let (nw, nh, nx, ny) = if st.fill_canvas {
-                            let nw = if st.axis.h() { (dw - l.x.max(0)).max(w as i32) as u32 } else { w };
-                            let nh = if st.axis.v() { (dh - l.y.max(0)).max(h as i32) as u32 } else { h };
-                            (nw, nh, if st.axis.h() { l.x.max(0) } else { l.x }, if st.axis.v() { l.y.max(0) } else { l.y })
+                        // (position, size, phase) per axis.
+                        let ((nx, nw, ox), (ny, nh, oy)) = if st.fill_canvas {
+                            // Both sides of the layer, left/up included, without moving the original.
+                            (
+                                if st.axis.h() { transform::fill_span(l.x, w, dw as u32) } else { (l.x, w, 0) },
+                                if st.axis.v() { transform::fill_span(l.y, h, dh as u32) } else { (l.y, h, 0) },
+                            )
                         } else {
-                            (if st.axis.h() { w * st.nx } else { w }, if st.axis.v() { h * st.ny } else { h }, l.x, l.y)
+                            ((l.x, if st.axis.h() { w * st.nx } else { w }, 0), (l.y, if st.axis.v() { h * st.ny } else { h }, 0))
                         };
-                        l.map_all(|img| transform::tile(img, nw, nh), |m| transform::tile(m, nw, nh));
+                        l.map_all(|img| transform::tile_from(img, ox, oy, nw, nh), |m| transform::tile_from(m, ox, oy, nw, nh));
                         l.x = nx;
                         l.y = ny;
                     }

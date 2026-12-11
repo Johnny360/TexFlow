@@ -457,6 +457,10 @@ pub fn show(ui: &mut egui::Ui, tab: &mut Tab, ed: &mut Editor, blocked: bool) {
         for i in 0..4 {
             painter.line_segment([c[i], c[(i + 1) % 4]], Stroke::new(1.5, theme::ACCENT));
         }
+        // Rotation knob on a stalk above the top edge.
+        let (top, knob) = rotate_knob(&t.place, &xf);
+        painter.line_segment([top, knob], Stroke::new(1.5, theme::ACCENT));
+        painter.circle(knob, 6.0, Color32::WHITE, Stroke::new(1.5, theme::ACCENT));
         for (_, p) in handle_points(&t.place, &xf) {
             let r = Rect::from_center_size(p, vec2(9.0, 9.0));
             painter.rect(r, 2.0, Color32::WHITE, Stroke::new(1.5, theme::ACCENT), egui::StrokeKind::Middle);
@@ -869,7 +873,22 @@ fn handle_points(p: &Placement, xf: &Xf) -> Vec<(Handle, Pos2)> {
         .collect()
 }
 
+/// Screen points of the top-edge middle and of the rotation knob above it (follows the angle).
+fn rotate_knob(p: &Placement, xf: &Xf) -> (Pos2, Pos2) {
+    let (tx, ty) = p.to_doc(0.0, -p.h / 2.0);
+    let top = xf.to_screen(tx, ty);
+    let up = vec2(p.angle.sin(), -p.angle.cos());
+    (top, top + up * 26.0)
+}
+
+fn on_knob(p: &Placement, xf: &Xf, s: Pos2) -> bool {
+    rotate_knob(p, xf).1.distance(s) <= 10.0
+}
+
 fn hit_handle(p: &Placement, xf: &Xf, s: Pos2) -> Option<Handle> {
+    if on_knob(p, xf, s) {
+        return Some(Handle::Rotate);
+    }
     if let Some((h, _)) = handle_points(p, xf).into_iter().find(|(_, hp)| hp.distance(s) <= 8.0) {
         return Some(h);
     }
@@ -955,6 +974,30 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
     let primary_down = ctx.input(|i| i.pointer.primary_down());
     let (shift, ctrl, alt) = ctx.input(|i| (i.modifiers.shift, i.modifiers.command, i.modifiers.alt));
     let settings = ed.settings.clone();
+
+    // Double-click on an image with Move: free transform for that layer.
+    // With Transform, a double-click inside the box applies it (like Photoshop).
+    if resp.double_clicked_by(egui::PointerButton::Primary) {
+        match ed.tool {
+            Tool::Move => {
+                if let Some(i) = pointer.and_then(|p| pick_layer(doc, p)) {
+                    ed.drag = None;
+                    doc.select_layer(i, false);
+                    ed.tool = Tool::Transform;
+                    return;
+                }
+            }
+            Tool::Transform => {
+                let inside = ed.transform.as_ref().zip(resp.hover_pos()).is_some_and(|(t, s)| hit_handle(&t.place, xf, s) == Some(Handle::Move));
+                if inside {
+                    ed.drag = None;
+                    commit_transform(doc, ed);
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
 
     match ed.tool {
         Tool::Move => {
@@ -1077,7 +1120,7 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
                     let switch = match handle {
                         Some(Handle::Scale(..)) => None,
                         Some(Handle::Move) if own => None,
-                        Some(Handle::Rotate) if near_box(&t.place, xf, s) => None,
+                        Some(Handle::Rotate) if near_box(&t.place, xf, s) || on_knob(&t.place, xf, s) => None,
                         _ => other,
                     };
                     if let Some(i) = switch {

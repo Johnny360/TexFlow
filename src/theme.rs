@@ -21,6 +21,8 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 
     ctx.global_style_mut(|style| {
+        // Labels are not selectable text: a click on a tab's or a row's name reaches the tab/row.
+        style.interaction.selectable_labels = false;
         style.text_styles = [
             (TextStyle::Small, FontId::new(11.0, FontFamily::Proportional)),
             (TextStyle::Body, FontId::new(13.5, FontFamily::Proportional)),

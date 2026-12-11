@@ -129,6 +129,22 @@ pub fn tile<P: Pixel>(src: &ImageBuffer<P, Vec<P::Subpixel>>, w: u32, h: u32) ->
     ImageBuffer::from_fn(w.max(1), h.max(1), |x, y| *src.get_pixel(x % sw, y % sh))
 }
 
+/// Tiles `src` into a `w`×`h` image whose pixel (0, 0) is source pixel (`ox`, `oy`) (wrapping).
+pub fn tile_from<P: Pixel>(src: &ImageBuffer<P, Vec<P::Subpixel>>, ox: u32, oy: u32, w: u32, h: u32) -> ImageBuffer<P, Vec<P::Subpixel>> {
+    let (sw, sh) = src.dimensions();
+    ImageBuffer::from_fn(w.max(1), h.max(1), |x, y| *src.get_pixel((x + ox) % sw, (y + oy) % sh))
+}
+
+/// One axis of "repeat until the canvas is full": a layer at `pos` with `size` px, on a canvas
+/// `canvas` px long. Returns (new position, new size, phase into the source) so the copies cover
+/// the whole canvas on both sides while the original stays where it is.
+pub fn fill_span(pos: i32, size: u32, canvas: u32) -> (i32, u32, u32) {
+    let start = pos.min(0);
+    let end = (canvas as i32).max(pos + size as i32);
+    let phase = (start - pos).rem_euclid(size.max(1) as i32) as u32;
+    (start, (end - start).max(1) as u32, phase)
+}
+
 /// Rasterizes a closed polygon (document pixels) into an anti-aliased mask.
 pub fn fill_polygon(w: u32, h: u32, pts: &[(f32, f32)]) -> GrayImage {
     const SUB: usize = 4;
@@ -177,6 +193,21 @@ pub fn fill_polygon(w: u32, h: u32, pts: &[(f32, f32)]) -> GrayImage {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn fill_span_covers_both_sides() {
+        // 100 px layer at x = 150 on a 512 canvas: starts at 0 and the original keeps its phase.
+        let (start, size, phase) = fill_span(150, 100, 512);
+        assert_eq!((start, size, phase), (0, 512, 50));
+        assert_eq!((start + 150 - start + phase as i32) % 100, 0, "doc x 150 shows source x 0");
+        // Already at the corner.
+        assert_eq!(fill_span(0, 128, 512), (0, 512, 0));
+        // Partly off to the left: keeps the start, still reaches the right edge.
+        assert_eq!(fill_span(-20, 100, 512), (-20, 532, 0));
+        // Bigger than the canvas: unchanged.
+        assert_eq!(fill_span(0, 600, 512), (0, 600, 0));
+    }
+
     use super::*;
 
     #[test]

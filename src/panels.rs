@@ -121,9 +121,14 @@ pub fn options_bar(app: &mut TexFlowApp, ui: &mut egui::Ui) {
                 .0
                 .on_hover_text("Configurar a grade");
             ui.toggle_value(&mut s.grid_show, format!("{} Grade", icon::GRID_NINE)).on_hover_text("Grade de referência (Ctrl+')");
+            context_actions(app, ui);
         })
         .response
         .rect;
+    if (used.width() - right_w).abs() > 0.5 {
+        // The context buttons changed: lay the bar out again with the new width right away.
+        ui.ctx().request_discard("options bar width");
+    }
     ui.data_mut(|d| d.insert_temp(right_id, used.width()));
     let left_rect = egui::Rect::from_min_max(bar.min, egui::pos2((bar.right() - right_w - 12.0).max(bar.left()), bar.bottom()));
     ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
@@ -712,6 +717,257 @@ pub fn layers_panel(app: &mut TexFlowApp, ui: &mut egui::Ui) {
     egui::ScrollArea::vertical().id_salt("layer-props").auto_shrink([false, false]).show(ui, |ui| properties(app, ui));
 }
 
+/// Something done to a layer mask or an adjustment mask, from the side panel or the options bar.
+#[derive(Clone, Copy)]
+pub enum MaskAction {
+    /// Start (true) or stop painting into this mask.
+    Paint(Target, bool),
+    /// The mask becomes the current selection.
+    FromSelection(Target),
+    Invert(Target),
+    /// Drops an adjustment's mask: it acts on the whole layer.
+    Everywhere(u64),
+    /// Bakes an adjustment into the pixels.
+    MergeAdjustment(u64),
+    AddLayerMask,
+    ApplyLayerMask,
+    RemoveLayerMask,
+    /// New adjustment, masked by the selection when there is one.
+    NewAdjustment,
+}
+
+pub fn mask_action(doc: &mut crate::doc::Document, ed: &mut crate::app::Editor, a: MaskAction) {
+    if doc.layers.is_empty() {
+        return;
+    }
+    let i = doc.active;
+    let sel = doc.selection.clone();
+    match a {
+        MaskAction::Paint(t, on) => {
+            ed.target = if on { t } else { Target::Pixels };
+            if on && !matches!(ed.tool, Tool::Brush | Tool::Eraser | Tool::Fill) {
+                ed.tool = Tool::Brush;
+            }
+        }
+        MaskAction::FromSelection(t) => {
+            doc.checkpoint(if t == Target::LayerMask { "Máscara pela seleção" } else { "Máscara do ajuste" });
+            let l = &mut doc.layers[i];
+            let m = selection_mask(&sel, l).map(std::sync::Arc::new);
+            match t {
+                Target::LayerMask => l.mask = m.or(l.mask.take()),
+                Target::AdjustmentMask(id) => {
+                    if let Some(a) = l.adjustment_mut(id) {
+                        a.mask = m;
+                    }
+                }
+                Target::Pixels => {}
+            }
+            l.touch();
+            doc.selection = None;
+            ed.target = t;
+        }
+        MaskAction::Invert(t) => {
+            doc.checkpoint("Inverter máscara");
+            let l = &mut doc.layers[i];
+            if let Some(m) = l.target_mask_mut(t) {
+                for p in m.pixels_mut() {
+                    p.0[0] = 255 - p.0[0];
+                }
+            }
+            l.touch();
+        }
+        MaskAction::Everywhere(id) => {
+            doc.checkpoint("Máscara do ajuste");
+            let l = &mut doc.layers[i];
+            if let Some(a) = l.adjustment_mut(id) {
+                a.mask = None;
+            }
+            l.touch();
+        }
+        MaskAction::MergeAdjustment(id) => {
+            doc.checkpoint("Mesclar ajuste");
+            let l = &mut doc.layers[i];
+            if let Some(pos) = l.adjustments.iter().position(|a| a.id == id) {
+                let a = l.adjustments.remove(pos);
+                if a.visible {
+                    let w = |x: u32, y: u32| a.mask.as_ref().map_or(1.0, |m| m.get_pixel(x, y).0[0] as f32 / 255.0);
+                    a.params.apply(l.image_mut(), &w);
+                }
+            }
+            l.touch();
+            ed.adj_open = None;
+            if ed.target == Target::AdjustmentMask(id) {
+                ed.target = Target::Pixels;
+            }
+        }
+        MaskAction::AddLayerMask => {
+            doc.checkpoint("Adicionar máscara");
+            let l = &mut doc.layers[i];
+            let m = selection_mask(&sel, l).unwrap_or_else(|| image::GrayImage::from_pixel(l.width(), l.height(), image::Luma([255])));
+            l.mask = Some(std::sync::Arc::new(m));
+            l.touch();
+            doc.selection = None;
+            ed.target = Target::LayerMask;
+            if !matches!(ed.tool, Tool::Brush | Tool::Eraser | Tool::Fill | Tool::Select | Tool::Lasso) {
+                ed.tool = Tool::Brush;
+            }
+        }
+        MaskAction::ApplyLayerMask => {
+            doc.checkpoint("Aplicar máscara");
+            let l = &mut doc.layers[i];
+            if let Some(m) = l.mask.take() {
+                for (x, y, p) in l.image_mut().enumerate_pixels_mut() {
+                    p.0[3] = (p.0[3] as u32 * m.get_pixel(x, y).0[0] as u32 / 255) as u8;
+                }
+            }
+            l.touch();
+            ed.target = Target::Pixels;
+        }
+        MaskAction::RemoveLayerMask => {
+            doc.checkpoint("Remover máscara");
+            let l = &mut doc.layers[i];
+            l.mask = None;
+            l.touch();
+            ed.target = Target::Pixels;
+        }
+        MaskAction::NewAdjustment => {
+            doc.checkpoint("Novo ajuste");
+            let l = &mut doc.layers[i];
+            let a = crate::doc::Adjustment::new(format!("Ajuste {}", l.adjustments.len() + 1), selection_mask(&sel, l));
+            ed.adj_open = Some(a.id);
+            // Like Photoshop: the selection became the mask. More areas picked now are added to it.
+            ed.target = Target::AdjustmentMask(a.id);
+            l.adjustments.push(a);
+            l.touch();
+            doc.selection = None;
+        }
+    }
+}
+
+/// One button of a mask action group (a toggle when `on` is set).
+struct ActBtn {
+    text: String,
+    on: Option<bool>,
+    enabled: bool,
+    tip: &'static str,
+    act: MaskAction,
+}
+
+impl ActBtn {
+    fn new(text: impl Into<String>, tip: &'static str, act: MaskAction) -> Self {
+        ActBtn { text: text.into(), on: None, enabled: true, tip, act }
+    }
+    fn enabled(mut self, e: bool) -> Self {
+        self.enabled = e;
+        self
+    }
+    fn toggle(mut self, on: bool) -> Self {
+        self.on = Some(on);
+        self
+    }
+}
+
+/// Draws the buttons (reversed for a right-to-left layout) and returns the clicked action.
+fn act_buttons(ui: &mut egui::Ui, mut btns: Vec<ActBtn>, reversed: bool) -> Option<MaskAction> {
+    if reversed {
+        btns.reverse();
+    }
+    let mut out = None;
+    for b in btns {
+        let r = match b.on {
+            Some(mut on) => {
+                let r = ui.toggle_value(&mut on, b.text);
+                if r.clicked() {
+                    out = Some(match b.act {
+                        MaskAction::Paint(t, _) => MaskAction::Paint(t, on),
+                        a => a,
+                    });
+                }
+                r
+            }
+            None => {
+                let r = ui.add_enabled(b.enabled, egui::Button::new(b.text));
+                if r.clicked() {
+                    out = Some(b.act);
+                }
+                r
+            }
+        };
+        let r = r.on_hover_text(b.tip);
+        if !b.enabled {
+            r.on_disabled_hover_text("Faça uma seleção primeiro");
+        }
+    }
+    out
+}
+
+/// The buttons of an open adjustment (its card in the panel, or the options bar when `compact`).
+fn adjustment_btns(doc: &crate::doc::Document, ed: &crate::app::Editor, id: u64, has_mask: bool, compact: bool) -> Vec<ActBtn> {
+    let t = Target::AdjustmentMask(id);
+    let sel = if compact { format!("{} Na seleção", icon::SELECTION) } else { "Máscara = seleção".to_owned() };
+    vec![
+        ActBtn::new(format!("{} Pintar máscara", icon::PAINT_BRUSH), "Pincel e borracha passam a pintar onde o ajuste age", MaskAction::Paint(t, true)).toggle(ed.target == t),
+        ActBtn::new(sel, "O ajuste passa a agir só na área selecionada", MaskAction::FromSelection(t)).enabled(doc.selection.is_some()),
+        ActBtn::new(format!("{} Inverter", icon::SWAP), "Troca a área onde o ajuste age", MaskAction::Invert(t)).enabled(has_mask),
+        ActBtn::new(format!("{} Camada toda", icon::SQUARE), "Remove a máscara: o ajuste vale para a camada inteira", MaskAction::Everywhere(id)).enabled(has_mask),
+        ActBtn::new(format!("{} Mesclar nos pixels", icon::STACK), "Grava o ajuste na imagem e remove-o da lista", MaskAction::MergeAdjustment(id)),
+    ]
+}
+
+fn adjustment_buttons(ui: &mut egui::Ui, doc: &mut crate::doc::Document, ed: &mut crate::app::Editor, id: u64, has_mask: bool, compact: bool) {
+    let btns = adjustment_btns(doc, ed, id, has_mask, compact);
+    if let Some(a) = act_buttons(ui, btns, false) {
+        mask_action(doc, ed, a);
+    }
+}
+
+/// Context buttons in the options bar: the open adjustment, the layer mask being painted, or
+/// what to do with a selection. The bar's right side is laid out right to left, so everything
+/// here is added in reverse to read left to right.
+fn context_actions(app: &mut TexFlowApp, ui: &mut egui::Ui) {
+    let Some(tab) = app.tabs.get_mut(app.active) else { return };
+    let doc = &mut tab.doc;
+    let ed = &mut app.ed;
+    let Some(l) = doc.active_layer() else { return };
+    let adj = ed.adj_open.and_then(|id| l.adjustment(id).map(|a| (id, a.name.clone(), a.mask.is_some())));
+    let mask_target = ed.target == Target::LayerMask && l.mask.is_some();
+    let has_sel = doc.selection.is_some();
+    let has_layer_mask = l.mask.is_some();
+    if adj.is_none() && !mask_target && !has_sel {
+        return;
+    }
+    ui.separator();
+    ui.spacing_mut().item_spacing.x = 4.0;
+    let (title, btns) = if let Some((id, name, has_mask)) = adj {
+        if ui.button(icon::X).on_hover_text("Fechar o ajuste (volta a pintar os pixels)").clicked() {
+            ed.adj_open = None;
+            ed.target = Target::Pixels;
+        }
+        (RichText::new(format!("{} {name}", icon::SLIDERS_HORIZONTAL)).color(theme::ACCENT), adjustment_btns(doc, ed, id, has_mask, true))
+    } else if mask_target {
+        let t = Target::LayerMask;
+        (
+            RichText::new(format!("{} Máscara da camada", icon::CIRCLE_HALF)).color(theme::ACCENT),
+            vec![
+                ActBtn::new(format!("{} = Seleção", icon::SELECTION), "A máscara passa a ser a seleção", MaskAction::FromSelection(t)).enabled(has_sel),
+                ActBtn::new(format!("{} Inverter", icon::SWAP), "Troca o que aparece e o que fica escondido", MaskAction::Invert(t)),
+                ActBtn::new(format!("{} Aplicar", icon::CHECK), "Grava a máscara no alpha e remove a máscara", MaskAction::ApplyLayerMask),
+                ActBtn::new(format!("{} Voltar aos pixels", icon::IMAGE), "Pincel e borracha voltam a pintar a imagem", MaskAction::Paint(t, false)),
+            ],
+        )
+    } else {
+        let mut v = vec![ActBtn::new(format!("{} Novo ajuste", icon::SLIDERS_HORIZONTAL), "Cria um ajuste (brilho, cor…) que age só na seleção", MaskAction::NewAdjustment)];
+        if !has_layer_mask {
+            v.push(ActBtn::new(format!("{} Máscara", icon::CIRCLE_HALF), "Esconde o que está fora da seleção, sem apagar", MaskAction::AddLayerMask));
+        }
+        (RichText::new(format!("{} Seleção:", icon::SELECTION)).color(theme::TEXT_DIM), v)
+    };
+    if let Some(a) = act_buttons(ui, btns, true) {
+        mask_action(doc, ed, a);
+    }
+    ui.label(title);
+}
+
 /// Selection as a mask over a layer (layer pixels).
 fn selection_mask(sel: &Option<crate::doc::Selection>, l: &Layer) -> Option<image::GrayImage> {
     sel.as_ref()?;
@@ -773,52 +1029,24 @@ fn properties(app: &mut TexFlowApp, ui: &mut egui::Ui) {
             let from_sel = doc.selection.is_some();
             let label = if from_sel { "Adicionar (da seleção)" } else { "Adicionar máscara" };
             if ui.button(format!("{} {label}", icon::CIRCLE_HALF)).clicked() {
-                doc.checkpoint("Adicionar máscara");
-                let sel = doc.selection.clone();
-                let l = &mut doc.layers[doc.active];
-                let m = selection_mask(&sel, l).unwrap_or_else(|| image::GrayImage::from_pixel(l.width(), l.height(), image::Luma([255])));
-                l.mask = Some(std::sync::Arc::new(m));
-                l.touch();
-                app.ed.target = Target::LayerMask;
-                if !matches!(app.ed.tool, Tool::Brush | Tool::Eraser | Tool::Fill) {
-                    app.ed.tool = Tool::Brush;
-                }
+                mask_action(doc, &mut app.ed, MaskAction::AddLayerMask);
             }
         } else {
             let mut painting = app.ed.target == Target::LayerMask;
             if ui.toggle_value(&mut painting, format!("{} Pintar", icon::PAINT_BRUSH)).clicked() {
-                app.ed.target = if painting { Target::LayerMask } else { Target::Pixels };
-                if painting && !matches!(app.ed.tool, Tool::Brush | Tool::Eraser | Tool::Fill) {
-                    app.ed.tool = Tool::Brush;
-                }
+                mask_action(doc, &mut app.ed, MaskAction::Paint(Target::LayerMask, painting));
+            }
+            if ui.add_enabled(doc.selection.is_some(), egui::Button::new("= Seleção")).on_hover_text("A máscara passa a ser a seleção").on_disabled_hover_text("Faça uma seleção primeiro").clicked() {
+                mask_action(doc, &mut app.ed, MaskAction::FromSelection(Target::LayerMask));
             }
             if ui.button("Inverter").clicked() {
-                doc.checkpoint("Inverter máscara");
-                let l = &mut doc.layers[doc.active];
-                if let Some(m) = l.mask_mut() {
-                    for p in m.pixels_mut() {
-                        p.0[0] = 255 - p.0[0];
-                    }
-                }
-                l.touch();
+                mask_action(doc, &mut app.ed, MaskAction::Invert(Target::LayerMask));
             }
             if ui.button("Aplicar").on_hover_text("Grava a máscara no alpha e remove a máscara").clicked() {
-                doc.checkpoint("Aplicar máscara");
-                let l = &mut doc.layers[doc.active];
-                if let Some(m) = l.mask.take() {
-                    for (x, y, p) in l.image_mut().enumerate_pixels_mut() {
-                        p.0[3] = (p.0[3] as u32 * m.get_pixel(x, y).0[0] as u32 / 255) as u8;
-                    }
-                }
-                l.touch();
-                app.ed.target = Target::Pixels;
+                mask_action(doc, &mut app.ed, MaskAction::ApplyLayerMask);
             }
             if ui.button(RichText::new("Remover").color(theme::DANGER)).clicked() {
-                doc.checkpoint("Remover máscara");
-                let l = &mut doc.layers[doc.active];
-                l.mask = None;
-                l.touch();
-                app.ed.target = Target::Pixels;
+                mask_action(doc, &mut app.ed, MaskAction::RemoveLayerMask);
             }
         }
     });
@@ -830,16 +1058,7 @@ fn properties(app: &mut TexFlowApp, ui: &mut egui::Ui) {
         let from_sel = doc.selection.is_some();
         let label = if from_sel { "Novo ajuste na seleção" } else { "Novo ajuste" };
         if ui.button(format!("{} {label}", icon::PLUS)).clicked() {
-            doc.checkpoint("Novo ajuste");
-            let sel = doc.selection.clone();
-            let l = &mut doc.layers[doc.active];
-            let a = crate::doc::Adjustment::new(format!("Ajuste {}", l.adjustments.len() + 1), selection_mask(&sel, l));
-            app.ed.adj_open = Some(a.id);
-            // Like Photoshop: the selection became the mask. More areas picked now are added to it.
-            app.ed.target = Target::AdjustmentMask(a.id);
-            l.adjustments.push(a);
-            l.touch();
-            doc.selection = None;
+            mask_action(doc, &mut app.ed, MaskAction::NewAdjustment);
         }
     });
     let open = app.ed.adj_open.and_then(|id| doc.layers[doc.active].adjustment(id).map(|a| (id, a.name.clone(), a.params, a.mask.is_some())));
@@ -854,9 +1073,7 @@ fn properties(app: &mut TexFlowApp, ui: &mut egui::Ui) {
                 }
             });
             if crate::dialogs::adjustment_sliders(ui, id, &mut params) {
-                if doc.undo_label() != Some("Editar ajuste") {
-                    doc.checkpoint("Editar ajuste");
-                }
+                doc.checkpoint_merge("Editar ajuste", app.ed.gesture);
                 let l = &mut doc.layers[doc.active];
                 if let Some(a) = l.adjustment_mut(id) {
                     a.params = params;
@@ -865,57 +1082,7 @@ fn properties(app: &mut TexFlowApp, ui: &mut egui::Ui) {
             }
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                let mut painting = app.ed.target == Target::AdjustmentMask(id);
-                if ui.toggle_value(&mut painting, format!("{} Pintar máscara", icon::PAINT_BRUSH)).clicked() {
-                    app.ed.target = if painting { Target::AdjustmentMask(id) } else { Target::Pixels };
-                    if painting && !matches!(app.ed.tool, Tool::Brush | Tool::Eraser | Tool::Fill) {
-                        app.ed.tool = Tool::Brush;
-                    }
-                }
-                if ui.add_enabled(doc.selection.is_some(), egui::Button::new("Máscara = seleção")).on_disabled_hover_text("Faça uma seleção primeiro").clicked() {
-                    doc.checkpoint("Máscara do ajuste");
-                    let sel = doc.selection.clone();
-                    let l = &mut doc.layers[doc.active];
-                    let m = selection_mask(&sel, l);
-                    if let Some(a) = l.adjustment_mut(id) {
-                        a.mask = m.map(std::sync::Arc::new);
-                    }
-                    l.touch();
-                }
-                if ui.add_enabled(has_mask, egui::Button::new("Inverter")).clicked() {
-                    doc.checkpoint("Inverter máscara");
-                    let l = &mut doc.layers[doc.active];
-                    if let Some(m) = l.target_mask_mut(Target::AdjustmentMask(id)) {
-                        for p in m.pixels_mut() {
-                            p.0[0] = 255 - p.0[0];
-                        }
-                    }
-                    l.touch();
-                }
-                if ui.add_enabled(has_mask, egui::Button::new("Camada toda")).on_hover_text("Remove a máscara: o ajuste vale para a camada inteira").clicked() {
-                    doc.checkpoint("Máscara do ajuste");
-                    let l = &mut doc.layers[doc.active];
-                    if let Some(a) = l.adjustment_mut(id) {
-                        a.mask = None;
-                    }
-                    l.touch();
-                }
-                if ui.button("Mesclar nos pixels").on_hover_text("Grava o ajuste na imagem e remove-o da lista").clicked() {
-                    doc.checkpoint("Mesclar ajuste");
-                    let l = &mut doc.layers[doc.active];
-                    if let Some(pos) = l.adjustments.iter().position(|a| a.id == id) {
-                        let a = l.adjustments.remove(pos);
-                        if a.visible {
-                            let w = |x: u32, y: u32| a.mask.as_ref().map_or(1.0, |m| m.get_pixel(x, y).0[0] as f32 / 255.0);
-                            a.params.apply(l.image_mut(), &w);
-                        }
-                    }
-                    l.touch();
-                    app.ed.adj_open = None;
-                    if app.ed.target == Target::AdjustmentMask(id) {
-                        app.ed.target = Target::Pixels;
-                    }
-                }
+                adjustment_buttons(ui, doc, &mut app.ed, id, has_mask, false);
             });
         });
     }

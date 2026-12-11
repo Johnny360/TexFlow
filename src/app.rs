@@ -266,6 +266,8 @@ pub struct Editor {
     pub renaming: Option<(u64, String)>,
     /// Image copied inside TexFlow, with its original position (pasted back in place).
     pub clip: Option<(RgbaImage, i32, i32)>,
+    /// Counts mouse presses: edits within one press (a slider drag) merge into one undo step.
+    pub gesture: u64,
 }
 
 impl Editor {
@@ -285,6 +287,7 @@ impl Editor {
             cursor_doc: None,
             renaming: None,
             clip: None,
+            gesture: 0,
         }
     }
 }
@@ -480,6 +483,15 @@ impl TexFlowApp {
     // ---------------------------------------------------------------- edit
 
     pub fn undo(&mut self) {
+        // Work not applied yet is undone first, on its own: a lasso point, then a moved transform box.
+        if self.ed.lasso.pop().is_some() {
+            return;
+        }
+        if let Some(t) = self.ed.transform.as_mut().filter(|t| t.changed()) {
+            t.place = t.start;
+            t.crop = canvas::FULL;
+            return;
+        }
         self.ed.transform = None;
         if let Some(d) = self.doc_mut() {
             d.undo();
@@ -1064,6 +1076,9 @@ impl eframe::App for TexFlowApp {
             self.dialog = Some(Dialog::ConfirmQuit);
         }
 
+        if ctx.input(|i| i.pointer.any_pressed() || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))) {
+            self.ed.gesture += 1;
+        }
         self.handle_input(&ctx);
 
         egui::Panel::top("menu")

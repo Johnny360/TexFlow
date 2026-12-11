@@ -166,10 +166,6 @@ impl Layer {
         Arc::make_mut(&mut self.image)
     }
 
-    pub fn mask_mut(&mut self) -> Option<&mut GrayImage> {
-        self.mask.as_mut().map(Arc::make_mut)
-    }
-
     pub fn adjustment(&self, id: u64) -> Option<&Adjustment> {
         self.adjustments.iter().find(|a| a.id == id)
     }
@@ -335,6 +331,8 @@ struct Snapshot {
 pub struct History {
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
+    /// (label, gesture) of the last merged checkpoint: changes from one slider drag are one step.
+    merge: Option<(String, u64)>,
 }
 
 const MAX_HISTORY: usize = 64;
@@ -425,12 +423,25 @@ impl Document {
 
     /// Saves the current state so it can be undone. Call before every change.
     pub fn checkpoint(&mut self, label: &str) {
+        self.history.merge = None;
         self.history.undo.push(self.snapshot(label));
         if self.history.undo.len() > MAX_HISTORY {
             self.history.undo.remove(0);
         }
         self.history.redo.clear();
         self.dirty = true;
+    }
+
+    /// Like [`Self::checkpoint`], but repeated calls with the same label during one gesture
+    /// (one mouse press, see `Editor::gesture`) make a single undo step.
+    pub fn checkpoint_merge(&mut self, label: &str, gesture: u64) {
+        let key = (label.to_owned(), gesture);
+        if self.history.merge.as_ref() == Some(&key) && self.undo_label() == Some(label) {
+            self.dirty = true;
+            return;
+        }
+        self.checkpoint(label);
+        self.history.merge = Some(key);
     }
 
     /// Drops the last checkpoint without restoring it (used when a dialog with live preview is cancelled
@@ -471,6 +482,7 @@ impl Document {
     }
 
     pub fn undo(&mut self) {
+        self.history.merge = None;
         if let Some(s) = self.history.undo.pop() {
             let label = s.label.clone();
             self.history.redo.push(self.snapshot(&label));
@@ -479,6 +491,7 @@ impl Document {
     }
 
     pub fn redo(&mut self) {
+        self.history.merge = None;
         if let Some(s) = self.history.redo.pop() {
             let label = s.label.clone();
             self.history.undo.push(self.snapshot(&label));
@@ -562,6 +575,19 @@ mod tests {
         assert_eq!(out.get_pixel(0, 0).0[3], 0);
         assert_eq!(out.get_pixel(1, 0).0, [255, 0, 0, 128]);
         assert_eq!(out.get_pixel(3, 1).0[3], 0);
+    }
+
+    #[test]
+    fn separate_slider_drags_are_separate_steps() {
+        let mut d = Document::with_layer("t", Layer::filled("bg", 1, 1, [0, 0, 0, 255]));
+        for (gesture, v) in [(1, 10u8), (1, 20), (2, 30), (2, 40)] {
+            d.checkpoint_merge("Editar", gesture);
+            d.layers[0].image_mut().put_pixel(0, 0, Rgba([v, 0, 0, 255]));
+        }
+        d.undo();
+        assert_eq!(d.layers[0].image.get_pixel(0, 0).0[0], 20, "only the second drag is undone");
+        d.undo();
+        assert_eq!(d.layers[0].image.get_pixel(0, 0).0[0], 0);
     }
 
     #[test]
