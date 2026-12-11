@@ -1,0 +1,988 @@
+//! Application state, menus, shortcuts and file handling.
+
+use std::path::{Path, PathBuf};
+
+use egui::{Color32, Key, KeyboardShortcut, Modifiers, RichText};
+use egui_phosphor::regular as icon;
+use image::RgbaImage;
+use serde::{Deserialize, Serialize};
+
+use crate::canvas::{self, Textures};
+use crate::dialogs::{self, Dialog};
+use crate::doc::{Document, IRect, Layer, Selection};
+use crate::io;
+use crate::ops::paint::Brush;
+use crate::{panels, theme};
+
+/// Where the layers panel lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Dock {
+    Right,
+    Left,
+    Floating,
+}
+
+impl Dock {
+    pub const ALL: [Dock; 3] = [Dock::Right, Dock::Left, Dock::Floating];
+    pub fn label(self) -> &'static str {
+        match self {
+            Dock::Right => "Fixo à direita",
+            Dock::Left => "Fixo à esquerda",
+            Dock::Floating => "Janela flutuante",
+        }
+    }
+}
+
+/// What is shown behind transparent pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CanvasBg {
+    CheckerDark,
+    CheckerLight,
+    Black,
+    White,
+}
+
+impl CanvasBg {
+    pub const ALL: [CanvasBg; 4] = [CanvasBg::CheckerDark, CanvasBg::CheckerLight, CanvasBg::Black, CanvasBg::White];
+    pub fn label(self) -> &'static str {
+        match self {
+            CanvasBg::CheckerDark => "Quadriculado escuro",
+            CanvasBg::CheckerLight => "Quadriculado claro",
+            CanvasBg::Black => "Preto",
+            CanvasBg::White => "Branco",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Tool {
+    Move,
+    Select,
+    Brush,
+    Eraser,
+    Fill,
+    Eyedropper,
+    Hand,
+}
+
+impl Tool {
+    pub const ALL: [Tool; 7] = [Tool::Move, Tool::Select, Tool::Brush, Tool::Eraser, Tool::Fill, Tool::Eyedropper, Tool::Hand];
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Tool::Move => icon::ARROWS_OUT_CARDINAL,
+            Tool::Select => icon::SELECTION,
+            Tool::Brush => icon::PAINT_BRUSH,
+            Tool::Eraser => icon::ERASER,
+            Tool::Fill => icon::PAINT_BUCKET,
+            Tool::Eyedropper => icon::EYEDROPPER,
+            Tool::Hand => icon::HAND,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Tool::Move => "Mover",
+            Tool::Select => "Seleção retangular",
+            Tool::Brush => "Pincel",
+            Tool::Eraser => "Borracha",
+            Tool::Fill => "Balde de tinta",
+            Tool::Eyedropper => "Conta-gotas",
+            Tool::Hand => "Mão (navegar)",
+        }
+    }
+
+    pub fn key(self) -> Key {
+        match self {
+            Tool::Move => Key::V,
+            Tool::Select => Key::M,
+            Tool::Brush => Key::B,
+            Tool::Eraser => Key::E,
+            Tool::Fill => Key::G,
+            Tool::Eyedropper => Key::I,
+            Tool::Hand => Key::H,
+        }
+    }
+}
+
+/// Settings remembered between sessions.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub snap: bool,
+    pub no_overlap: bool,
+    pub snap_distance: f32,
+    pub atlas_padding: u32,
+    pub atlas_power_of_two: bool,
+    pub tile_preview: bool,
+    pub layers_dock: Dock,
+    pub canvas_bg: CanvasBg,
+    /// Smooth (bilinear) display when zoomed in, instead of crisp pixels.
+    pub smooth_zoom: bool,
+    pub jpeg_quality: u8,
+    pub fill_tolerance: u8,
+    pub brush_size: f32,
+    pub brush_hardness: f32,
+    pub brush_flow: f32,
+    pub primary: [u8; 4],
+    pub secondary: [u8; 4],
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let b = Brush::default();
+        Self {
+            snap: true,
+            no_overlap: false,
+            snap_distance: 10.0,
+            atlas_padding: 0,
+            atlas_power_of_two: true,
+            tile_preview: false,
+            layers_dock: Dock::Right,
+            canvas_bg: CanvasBg::CheckerDark,
+            smooth_zoom: false,
+            jpeg_quality: 92,
+            fill_tolerance: 16,
+            brush_size: b.size,
+            brush_hardness: b.hardness,
+            brush_flow: b.flow,
+            primary: [255, 255, 255, 255],
+            secondary: [0, 0, 0, 255],
+        }
+    }
+}
+
+impl Settings {
+    pub fn brush(&self) -> Brush {
+        Brush { size: self.brush_size, hardness: self.brush_hardness, flow: self.brush_flow }
+    }
+}
+
+pub struct View {
+    pub zoom: f32,
+    pub pan: egui::Vec2,
+    pub needs_fit: bool,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self { zoom: 1.0, pan: egui::Vec2::ZERO, needs_fit: true }
+    }
+}
+
+pub struct Tab {
+    pub doc: Document,
+    pub view: View,
+}
+
+impl Tab {
+    pub fn new(doc: Document) -> Self {
+        Self { doc, view: View::default() }
+    }
+}
+
+/// Everything the canvas and panels need besides the documents.
+pub struct Editor {
+    pub tool: Tool,
+    pub settings: Settings,
+    pub textures: Textures,
+    pub drag: Option<canvas::Drag>,
+    /// Brush paints into the active layer's mask instead of its pixels.
+    pub edit_mask: bool,
+    pub cursor_doc: Option<(i32, i32)>,
+    pub renaming: Option<(u64, String)>,
+    /// Image copied inside TexFlow, with its original position (pasted back in place).
+    pub clip: Option<(RgbaImage, i32, i32)>,
+}
+
+pub struct Toast {
+    text: String,
+    error: bool,
+    until: f64,
+}
+
+pub struct TexFlowApp {
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub ed: Editor,
+    pub dialog: Option<Dialog>,
+    toasts: Vec<Toast>,
+    quit_confirmed: bool,
+}
+
+const SETTINGS_KEY: &str = "texflow-settings";
+
+impl TexFlowApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
+        theme::apply(&cc.egui_ctx);
+        let settings = cc
+            .storage
+            .and_then(|s| eframe::get_value::<Settings>(s, SETTINGS_KEY))
+            .unwrap_or_default();
+        let mut app = Self {
+            tabs: Vec::new(),
+            active: 0,
+            ed: Editor {
+                tool: Tool::Move,
+                settings,
+                textures: Textures::default(),
+                drag: None,
+                edit_mask: false,
+                cursor_doc: None,
+                renaming: None,
+                clip: None,
+            },
+            dialog: None,
+            toasts: Vec::new(),
+            quit_confirmed: false,
+        };
+        for f in files {
+            app.open_path(&f, true);
+        }
+        app
+    }
+
+    pub fn tab(&self) -> Option<&Tab> {
+        self.tabs.get(self.active)
+    }
+    pub fn tab_mut(&mut self) -> Option<&mut Tab> {
+        self.tabs.get_mut(self.active)
+    }
+    pub fn doc_mut(&mut self) -> Option<&mut Document> {
+        self.tabs.get_mut(self.active).map(|t| &mut t.doc)
+    }
+
+    pub fn toast(&mut self, text: impl Into<String>) {
+        self.toasts.push(Toast { text: text.into(), error: false, until: f64::NAN });
+    }
+    pub fn error(&mut self, text: impl Into<String>) {
+        self.toasts.push(Toast { text: text.into(), error: true, until: f64::NAN });
+    }
+
+    pub fn add_tab(&mut self, doc: Document) {
+        self.tabs.push(Tab::new(doc));
+        self.active = self.tabs.len() - 1;
+    }
+
+    // ---------------------------------------------------------------- files
+
+    /// Opens a file. Images go to a new tab when `new_tab`, otherwise they become layers.
+    pub fn open_path(&mut self, path: &Path, new_tab: bool) {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let is_project = ext == "texf" || ext == "psd";
+        if new_tab || is_project || self.tabs.is_empty() {
+            match io::open(path) {
+                Ok(doc) => self.add_tab(doc),
+                Err(e) => self.error(format!("{e:#}")),
+            }
+        } else {
+            match io::load_layers(path) {
+                Ok(layers) => {
+                    let doc = &mut self.tabs[self.active].doc;
+                    doc.checkpoint("Importar camada");
+                    for l in layers {
+                        doc.add_layer(l);
+                    }
+                }
+                Err(e) => self.error(format!("{e:#}")),
+            }
+        }
+    }
+
+    fn image_filter(d: rfd::FileDialog) -> rfd::FileDialog {
+        let mut all: Vec<&str> = vec!["texf", "psd"];
+        all.extend_from_slice(io::IMAGE_EXTENSIONS);
+        d.add_filter("Imagens e projetos", &all)
+            .add_filter("Projeto TexFlow", &["texf"])
+            .add_filter("Photoshop", &["psd"])
+            .add_filter("Imagens", io::IMAGE_EXTENSIONS)
+    }
+
+    pub fn open_dialog(&mut self) {
+        if let Some(files) = Self::image_filter(rfd::FileDialog::new().set_title("Abrir")).pick_files() {
+            for f in files {
+                self.open_path(&f, true);
+            }
+        }
+    }
+
+    pub fn import_dialog(&mut self) {
+        if let Some(files) = Self::image_filter(rfd::FileDialog::new().set_title("Importar como camadas")).pick_files() {
+            for f in files {
+                self.open_path(&f, false);
+            }
+        }
+    }
+
+    pub fn save(&mut self, save_as: bool) -> bool {
+        let Some(tab) = self.tabs.get_mut(self.active) else { return false };
+        let path = match (&tab.doc.path, save_as) {
+            (Some(p), false) => p.clone(),
+            _ => match rfd::FileDialog::new()
+                .set_title("Salvar projeto")
+                .add_filter("Projeto TexFlow", &["texf"])
+                .set_file_name(format!("{}.texf", tab.doc.name))
+                .save_file()
+            {
+                Some(p) => p.with_extension("texf"),
+                None => return false,
+            },
+        };
+        match io::save_texf(&tab.doc, &path) {
+            Ok(()) => {
+                tab.doc.path = Some(path.clone());
+                tab.doc.name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Sem título").to_owned();
+                tab.doc.dirty = false;
+                self.toast(format!("Projeto salvo: {}", path.display()));
+                true
+            }
+            Err(e) => {
+                self.error(format!("Erro ao salvar: {e:#}"));
+                false
+            }
+        }
+    }
+
+    /// Exports the flattened document, or only the active layer.
+    pub fn export(&mut self, only_layer: bool) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let doc = &tab.doc;
+        let (img, name) = if only_layer {
+            match doc.active_layer() {
+                Some(l) => {
+                    // Layer at its own size, with its mask and opacity applied.
+                    let mut local = l.clone();
+                    local.x = 0;
+                    local.y = 0;
+                    (crate::doc::composite_layers(l.width(), l.height(), &[&local]), l.name.clone())
+                }
+                None => return,
+            }
+        } else {
+            (doc.composite(), doc.name.clone())
+        };
+        let mut d = rfd::FileDialog::new().set_title("Exportar imagem").set_file_name(format!("{name}.png"));
+        for e in io::EXPORT_EXTENSIONS {
+            d = d.add_filter(e.to_uppercase(), &[*e]);
+        }
+        if let Some(mut path) = d.save_file() {
+            if path.extension().is_none() {
+                path.set_extension("png");
+            }
+            match io::export(&img, &path, self.ed.settings.jpeg_quality) {
+                Ok(()) => self.toast(format!("Exportado: {}", path.display())),
+                Err(e) => self.error(format!("Erro ao exportar: {e:#}")),
+            }
+        }
+    }
+
+    pub fn close_tab(&mut self, i: usize, force: bool) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        if !force && self.tabs[i].doc.dirty {
+            self.dialog = Some(Dialog::ConfirmClose(i));
+            return;
+        }
+        self.tabs.remove(i);
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len().saturating_sub(1);
+        } else if i < self.active {
+            self.active -= 1;
+        }
+    }
+
+    // ---------------------------------------------------------------- edit
+
+    pub fn undo(&mut self) {
+        if let Some(d) = self.doc_mut() {
+            d.undo();
+        }
+    }
+    pub fn redo(&mut self) {
+        if let Some(d) = self.doc_mut() {
+            d.redo();
+        }
+    }
+
+    /// Copies the active layer (limited to the selection) to the system clipboard.
+    pub fn copy(&mut self, ctx: &egui::Context, cut: bool) {
+        let Some(doc) = self.doc_mut() else { return };
+        let Some(layer) = doc.active_layer() else { return };
+        let lr = layer.rect();
+        let region = match &doc.selection {
+            Some(s) => s.bounds.intersect(&lr),
+            None => lr,
+        };
+        if region.is_empty() {
+            return;
+        }
+        let mut out = RgbaImage::new(region.w as u32, region.h as u32);
+        for (x, y, p) in out.enumerate_pixels_mut() {
+            let dx = region.x + x as i32;
+            let dy = region.y + y as i32;
+            let mut px = layer.image.get_pixel((dx - lr.x) as u32, (dy - lr.y) as u32).0;
+            let k = doc.selection.as_ref().map_or(1.0, |s| s.weight(dx, dy));
+            px[3] = (px[3] as f32 * k).round() as u8;
+            *p = image::Rgba(px);
+        }
+        ctx.copy_image(egui::ColorImage::from_rgba_unmultiplied([out.width() as usize, out.height() as usize], out.as_raw()));
+        if cut {
+            doc.checkpoint("Recortar");
+            clear_selection_pixels(doc);
+        }
+        self.ed.clip = Some((out, region.x, region.y));
+    }
+
+    /// Pastes an image as a new layer (or a new document when none is open).
+    pub fn paste_image(&mut self, img: RgbaImage) {
+        // Pasting what was just copied here keeps it in its original position.
+        let pos = match &self.ed.clip {
+            Some((c, x, y)) if c.dimensions() == img.dimensions() && c.as_raw() == img.as_raw() => (*x, *y),
+            _ => (0, 0),
+        };
+        match self.doc_mut() {
+            Some(doc) => {
+                doc.checkpoint("Colar");
+                let mut l = Layer::new(doc.next_layer_name("Colado"), img);
+                l.x = pos.0;
+                l.y = pos.1;
+                doc.add_layer(l);
+            }
+            None => self.add_tab(Document::with_layer("Colado", Layer::new("Colado", img))),
+        }
+    }
+
+    // ---------------------------------------------------------------- frame
+
+    fn handle_input(&mut self, ctx: &egui::Context) {
+        // Files dropped on the window.
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        if !dropped.is_empty() {
+            let had_tab = !self.tabs.is_empty();
+            for p in &dropped {
+                self.open_path(p, false);
+            }
+            if had_tab && dropped.len() > 1 {
+                self.toast(format!("{} imagens adicionadas como camadas — use \"Organizar atlas\" para distribuí-las", dropped.len()));
+            }
+        }
+
+        // Clipboard events (egui turns Ctrl+C / Ctrl+X / Ctrl+V into these).
+        if !ctx.egui_wants_keyboard_input() {
+            let events = ctx.input(|i| i.events.clone());
+            for e in events {
+                match e {
+                    egui::Event::Copy => self.copy(ctx, false),
+                    egui::Event::Cut => self.copy(ctx, true),
+                    egui::Event::PasteImage(img) => {
+                        let rgba: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+                        if let Some(i) = RgbaImage::from_raw(img.width() as u32, img.height() as u32, rgba) {
+                            self.paste_image(i);
+                        }
+                    }
+                    egui::Event::Paste(_) => {
+                        if let Some((img, _, _)) = self.ed.clip.clone() {
+                            self.paste_image(img);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if ctx.egui_wants_keyboard_input() || self.dialog.is_some() {
+            return;
+        }
+        let cmd = Modifiers::COMMAND;
+        let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        let sc = |m, k| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
+
+        if sc(cmd_shift, Key::Z) || sc(cmd, Key::Y) {
+            self.redo();
+        }
+        if sc(cmd, Key::Z) {
+            self.undo();
+        }
+        if sc(cmd, Key::N) {
+            self.dialog = Some(Dialog::new_document());
+        }
+        if sc(cmd_shift, Key::I) {
+            self.import_dialog();
+        }
+        if sc(cmd, Key::O) {
+            self.open_dialog();
+        }
+        if sc(cmd_shift, Key::S) {
+            self.save(true);
+        }
+        if sc(cmd, Key::S) {
+            self.save(false);
+        }
+        if sc(cmd_shift, Key::E) {
+            self.export(true);
+        }
+        if sc(cmd, Key::E) {
+            self.export(false);
+        }
+        if sc(cmd, Key::W) {
+            self.close_tab(self.active, false);
+        }
+        if sc(Modifiers::CTRL, Key::Tab) && !self.tabs.is_empty() {
+            self.active = (self.active + 1) % self.tabs.len();
+        }
+        if sc(cmd, Key::A) {
+            if let Some(d) = self.doc_mut() {
+                d.checkpoint("Selecionar tudo");
+                d.selection = Selection::rect(d.width, d.height, d.bounds());
+            }
+        }
+        if sc(cmd, Key::D) {
+            if let Some(d) = self.doc_mut() {
+                if d.selection.is_some() {
+                    d.checkpoint("Desmarcar");
+                    d.selection = None;
+                }
+            }
+        }
+        if sc(cmd, Key::I) {
+            self.invert_selection();
+        }
+        if sc(cmd, Key::J) {
+            self.duplicate_layer();
+        }
+        if sc(cmd, Key::Num0) {
+            if let Some(t) = self.tab_mut() {
+                t.view.needs_fit = true;
+            }
+        }
+        if sc(cmd, Key::Num1) {
+            if let Some(t) = self.tab_mut() {
+                t.view.zoom = 1.0;
+                t.view.pan = egui::Vec2::ZERO;
+            }
+        }
+        if sc(Modifiers::NONE, Key::Delete) || sc(Modifiers::NONE, Key::Backspace) {
+            if let Some(d) = self.doc_mut() {
+                d.checkpoint("Apagar");
+                clear_selection_pixels(d);
+            }
+        }
+        if sc(Modifiers::NONE, Key::X) {
+            std::mem::swap(&mut self.ed.settings.primary, &mut self.ed.settings.secondary);
+        }
+        if sc(Modifiers::NONE, Key::OpenBracket) {
+            self.ed.settings.brush_size = (self.ed.settings.brush_size / 1.2).max(1.0);
+        }
+        if sc(Modifiers::NONE, Key::CloseBracket) {
+            self.ed.settings.brush_size = (self.ed.settings.brush_size * 1.2).min(1000.0);
+        }
+        if sc(Modifiers::NONE, Key::T) {
+            self.ed.settings.tile_preview = !self.ed.settings.tile_preview;
+        }
+        for t in Tool::ALL {
+            if sc(Modifiers::NONE, t.key()) {
+                self.ed.tool = t;
+            }
+        }
+    }
+
+    pub fn invert_selection(&mut self) {
+        if let Some(d) = self.doc_mut() {
+            d.checkpoint("Inverter seleção");
+            d.selection = match &d.selection {
+                Some(s) => s.inverted(),
+                None => Selection::rect(d.width, d.height, d.bounds()),
+            };
+        }
+    }
+
+    pub fn duplicate_layer(&mut self) {
+        if let Some(d) = self.doc_mut() {
+            if let Some(l) = d.active_layer().cloned() {
+                d.checkpoint("Duplicar camada");
+                let mut c = l;
+                c.id = crate::doc::next_id();
+                c.name = format!("{} cópia", c.name);
+                c.touch();
+                d.add_layer(c);
+            }
+        }
+    }
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        let has_doc = !self.tabs.is_empty();
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.label(RichText::new(format!("{} TexFlow", icon::STACK)).strong().color(theme::ACCENT));
+            ui.add_space(8.0);
+            ui.menu_button("Arquivo", |ui| {
+                if ui.add(egui::Button::new(format!("{} Novo…", icon::FILE_PLUS)).shortcut_text("Ctrl+N")).clicked() {
+                    self.dialog = Some(Dialog::new_document());
+                }
+                if ui.add(egui::Button::new(format!("{} Abrir…", icon::FOLDER_OPEN)).shortcut_text("Ctrl+O")).clicked() {
+                    self.open_dialog();
+                }
+                if ui.add_enabled(has_doc, egui::Button::new(format!("{} Importar como camadas…", icon::IMAGE)).shortcut_text("Ctrl+Shift+I")).clicked() {
+                    self.import_dialog();
+                }
+                ui.separator();
+                if ui.add_enabled(has_doc, egui::Button::new(format!("{} Salvar", icon::FLOPPY_DISK)).shortcut_text("Ctrl+S")).clicked() {
+                    self.save(false);
+                }
+                if ui.add_enabled(has_doc, egui::Button::new("Salvar como…").shortcut_text("Ctrl+Shift+S")).clicked() {
+                    self.save(true);
+                }
+                ui.separator();
+                if ui.add_enabled(has_doc, egui::Button::new(format!("{} Exportar imagem…", icon::EXPORT)).shortcut_text("Ctrl+E")).clicked() {
+                    self.export(false);
+                }
+                if ui.add_enabled(has_doc, egui::Button::new("Exportar camada ativa…").shortcut_text("Ctrl+Shift+E")).clicked() {
+                    self.export(true);
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Qualidade JPG");
+                    ui.add(egui::Slider::new(&mut self.ed.settings.jpeg_quality, 50..=100));
+                });
+                ui.separator();
+                if ui.add_enabled(has_doc, egui::Button::new("Fechar aba").shortcut_text("Ctrl+W")).clicked() {
+                    self.close_tab(self.active, false);
+                }
+            });
+
+            ui.menu_button("Editar", |ui| {
+                let (undo, redo) = self
+                    .tab()
+                    .map(|t| (t.doc.undo_label().map(str::to_owned), t.doc.redo_label().map(str::to_owned)))
+                    .unwrap_or_default();
+                let u = undo.as_deref().map_or("Desfazer".to_owned(), |l| format!("Desfazer: {l}"));
+                if ui.add_enabled(undo.is_some(), egui::Button::new(format!("{} {u}", icon::ARROW_COUNTER_CLOCKWISE)).shortcut_text("Ctrl+Z")).clicked() {
+                    self.undo();
+                }
+                let r = redo.as_deref().map_or("Refazer".to_owned(), |l| format!("Refazer: {l}"));
+                if ui.add_enabled(redo.is_some(), egui::Button::new(format!("{} {r}", icon::ARROW_CLOCKWISE)).shortcut_text("Ctrl+Y")).clicked() {
+                    self.redo();
+                }
+                ui.separator();
+                if ui.add_enabled(has_doc, egui::Button::new(format!("{} Recortar", icon::SCISSORS)).shortcut_text("Ctrl+X")).clicked() {
+                    self.copy(ui.ctx(), true);
+                }
+                if ui.add_enabled(has_doc, egui::Button::new(format!("{} Copiar", icon::COPY)).shortcut_text("Ctrl+C")).clicked() {
+                    self.copy(ui.ctx(), false);
+                }
+                ui.label(RichText::new("Colar: Ctrl+V (imagens de qualquer programa)").small().color(theme::TEXT_DIM));
+                ui.separator();
+                if ui.add_enabled(has_doc, egui::Button::new(format!("{} Preencher com a cor primária", icon::PAINT_BUCKET))).clicked() {
+                    let c = self.ed.settings.primary;
+                    if let Some(d) = self.doc_mut() {
+                        d.checkpoint("Preencher");
+                        fill_selection(d, c);
+                    }
+                }
+                if ui.add_enabled(has_doc, egui::Button::new(format!("{} Apagar conteúdo", icon::TRASH)).shortcut_text("Del")).clicked() {
+                    if let Some(d) = self.doc_mut() {
+                        d.checkpoint("Apagar");
+                        clear_selection_pixels(d);
+                    }
+                }
+            });
+
+            ui.menu_button("Seleção", |ui| {
+                ui.add_enabled_ui(has_doc, |ui| {
+                    if ui.add(egui::Button::new(format!("{} Selecionar tudo", icon::SELECTION_ALL)).shortcut_text("Ctrl+A")).clicked() {
+                        if let Some(d) = self.doc_mut() {
+                            d.checkpoint("Selecionar tudo");
+                            d.selection = Selection::rect(d.width, d.height, d.bounds());
+                        }
+                    }
+                    if ui.add(egui::Button::new("Desmarcar").shortcut_text("Ctrl+D")).clicked() {
+                        if let Some(d) = self.doc_mut() {
+                            d.checkpoint("Desmarcar");
+                            d.selection = None;
+                        }
+                    }
+                    if ui.add(egui::Button::new("Inverter seleção").shortcut_text("Ctrl+I")).clicked() {
+                        self.invert_selection();
+                    }
+                    if ui.button("Selecionar pelo alpha da camada").clicked() {
+                        if let Some(d) = self.doc_mut() {
+                            select_from_alpha(d);
+                        }
+                    }
+                });
+            });
+
+            ui.menu_button("Imagem", |ui| {
+                ui.add_enabled_ui(has_doc, |ui| {
+                    if ui.button(format!("{} Ajustes de imagem…", icon::SLIDERS_HORIZONTAL)).clicked() {
+                        self.dialog = dialogs::open_adjust(self);
+                    }
+                    if ui.button(format!("{} Remover fundo por cor…", icon::MAGIC_WAND)).clicked() {
+                        self.dialog = dialogs::open_color_to_alpha(self);
+                    }
+                    if ui.button(format!("{} Criar textura seamless…", icon::INFINITY)).clicked() {
+                        self.dialog = dialogs::open_seamless(self);
+                    }
+                    ui.separator();
+                    if ui.button(format!("{} Organizar como atlas…", icon::SQUARES_FOUR)).clicked() {
+                        self.dialog = Some(Dialog::atlas());
+                    }
+                    if ui.button("Tamanho da tela…").clicked() {
+                        self.dialog = self.tab().map(|t| Dialog::canvas_size(&t.doc));
+                    }
+                    if ui.button("Ajustar tela às camadas").clicked() {
+                        if let Some(d) = self.doc_mut() {
+                            fit_canvas_to_layers(d);
+                        }
+                    }
+                    if ui.button("Deslocar metade (checar emendas)").clicked() {
+                        if let Some(d) = self.doc_mut() {
+                            if let Some(l) = d.active_layer() {
+                                let img = crate::ops::seamless::offset_wrap(&l.image, l.width() as i32 / 2, l.height() as i32 / 2);
+                                d.checkpoint("Deslocar metade");
+                                let l = d.active_layer_mut().unwrap();
+                                *l.image_mut() = img;
+                                l.touch();
+                            }
+                        }
+                    }
+                });
+            });
+
+            ui.menu_button("Canais", |ui| {
+                ui.add_enabled_ui(has_doc, |ui| {
+                    ui.label(RichText::new("Extrair canal da camada ativa").small().color(theme::TEXT_DIM));
+                    for ch in crate::ops::channels::Channel::ALL {
+                        if ui.button(format!("{} {}", icon::DROP, ch.label())).clicked() {
+                            if let Some(d) = self.doc_mut() {
+                                extract_channel(d, ch);
+                            }
+                        }
+                    }
+                    ui.separator();
+                    if ui.button(format!("{} Empacotar canais (ORM, máscaras)…", icon::STACK)).clicked() {
+                        self.dialog = self.tab().map(|t| Dialog::pack(&t.doc));
+                    }
+                });
+            });
+
+            ui.menu_button("Exibir", |ui| {
+                ui.checkbox(&mut self.ed.settings.tile_preview, "Prévia repetida (tile)  [T]");
+                ui.checkbox(&mut self.ed.settings.smooth_zoom, "Zoom suave (sem pixels aparentes)");
+                ui.menu_button(format!("{} Fundo da transparência", icon::CHECKERBOARD), |ui| {
+                    for b in CanvasBg::ALL {
+                        ui.radio_value(&mut self.ed.settings.canvas_bg, b, b.label());
+                    }
+                });
+                ui.menu_button(format!("{} Painel de camadas", icon::SIDEBAR_SIMPLE), |ui| {
+                    for d in Dock::ALL {
+                        ui.radio_value(&mut self.ed.settings.layers_dock, d, d.label());
+                    }
+                });
+                ui.separator();
+                if ui.add_enabled(has_doc, egui::Button::new("Enquadrar").shortcut_text("Ctrl+0")).clicked() {
+                    if let Some(t) = self.tab_mut() {
+                        t.view.needs_fit = true;
+                    }
+                }
+                if ui.add_enabled(has_doc, egui::Button::new("Tamanho real (100%)").shortcut_text("Ctrl+1")).clicked() {
+                    if let Some(t) = self.tab_mut() {
+                        t.view.zoom = 1.0;
+                        t.view.pan = egui::Vec2::ZERO;
+                    }
+                }
+            });
+        });
+    }
+
+    fn toasts(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        for t in &mut self.toasts {
+            if t.until.is_nan() {
+                t.until = now + if t.error { 6.0 } else { 3.0 };
+            }
+        }
+        self.toasts.retain(|t| t.until > now);
+        if self.toasts.is_empty() {
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        egui::Area::new(egui::Id::unique("toasts"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-300.0, -40.0))
+            .order(egui::Order::Tooltip)
+            .show(ctx, |ui| {
+                for t in &self.toasts {
+                    egui::Frame::new()
+                        .fill(theme::SURFACE_HI)
+                        .stroke(egui::Stroke::new(1.0, if t.error { theme::DANGER } else { theme::BORDER }))
+                        .corner_radius(10)
+                        .inner_margin(egui::Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.set_max_width(380.0);
+                            let (ic, col) = if t.error { (icon::WARNING_CIRCLE, theme::DANGER) } else { (icon::CHECK_CIRCLE, theme::SUCCESS) };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(ic).color(col));
+                                ui.label(&t.text);
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+            });
+    }
+}
+
+// ---------------------------------------------------------------- document helpers
+
+/// Weight of the selection at a layer pixel (1 when nothing is selected).
+pub fn layer_weight<'a>(sel: &'a Option<Selection>, lx: i32, ly: i32) -> impl Fn(u32, u32) -> f32 + Sync + 'a {
+    move |x, y| match sel {
+        Some(s) => s.weight(x as i32 + lx, y as i32 + ly),
+        None => 1.0,
+    }
+}
+
+pub fn clear_selection_pixels(d: &mut Document) {
+    let sel = d.selection.clone();
+    let Some(l) = d.active_layer_mut() else { return };
+    let (lx, ly) = (l.x, l.y);
+    let w = layer_weight(&sel, lx, ly);
+    for (x, y, p) in l.image_mut().enumerate_pixels_mut() {
+        let k = w(x, y);
+        p.0[3] = (p.0[3] as f32 * (1.0 - k)).round() as u8;
+    }
+    l.touch();
+}
+
+pub fn fill_selection(d: &mut Document, color: [u8; 4]) {
+    let sel = d.selection.clone();
+    let Some(l) = d.active_layer_mut() else { return };
+    let w = layer_weight(&sel, l.x, l.y);
+    crate::ops::paint::fill(l.image_mut(), color, &w);
+    l.touch();
+}
+
+pub fn select_from_alpha(d: &mut Document) {
+    let Some(l) = d.active_layer() else { return };
+    let mut m = image::GrayImage::new(d.width, d.height);
+    for (x, y, p) in l.image.enumerate_pixels() {
+        let dx = x as i32 + l.x;
+        let dy = y as i32 + l.y;
+        if dx >= 0 && dy >= 0 && dx < d.width as i32 && dy < d.height as i32 {
+            m.put_pixel(dx as u32, dy as u32, image::Luma([p.0[3]]));
+        }
+    }
+    d.checkpoint("Selecionar pelo alpha");
+    d.selection = Selection::from_mask(m);
+}
+
+pub fn extract_channel(d: &mut Document, ch: crate::ops::channels::Channel) {
+    let Some(l) = d.active_layer() else { return };
+    let img = crate::ops::channels::extract(&l.image, ch);
+    let mut nl = Layer::new(format!("{} ({})", l.name, ch.short()), img);
+    nl.x = l.x;
+    nl.y = l.y;
+    d.checkpoint("Extrair canal");
+    d.add_layer(nl);
+}
+
+pub fn fit_canvas_to_layers(d: &mut Document) {
+    let r = d.layers.iter().filter(|l| l.visible).fold(IRect::new(0, 0, 0, 0), |acc, l| acc.union(&l.rect()));
+    if r.is_empty() {
+        return;
+    }
+    d.checkpoint("Ajustar tela");
+    for l in &mut d.layers {
+        l.x -= r.x;
+        l.y -= r.y;
+    }
+    d.width = r.w as u32;
+    d.height = r.h as u32;
+    d.selection = None;
+}
+
+impl eframe::App for TexFlowApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_confirmed && self.tabs.iter().any(|t| t.doc.dirty) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.dialog = Some(Dialog::ConfirmQuit);
+        }
+
+        self.handle_input(&ctx);
+
+        egui::Panel::top("menu")
+            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(10, 6)))
+            .show(ui, |ui| self.menu_bar(ui));
+        egui::Panel::top("tabs")
+            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin { left: 8, right: 8, top: 0, bottom: 0 }))
+            .show(ui, |ui| panels::tab_strip(self, ui));
+        if !self.tabs.is_empty() {
+            egui::Panel::top("options").frame(theme::panel_frame(6)).show(ui, |ui| panels::options_bar(self, ui));
+        }
+        egui::Panel::bottom("status").frame(theme::panel_frame(4)).show(ui, |ui| panels::status_bar(self, ui));
+        egui::Panel::left("tools").resizable(false).exact_size(52.0).frame(theme::panel_frame(6)).show(ui, |ui| panels::toolbar(self, ui));
+        if !self.tabs.is_empty() {
+            match self.ed.settings.layers_dock {
+                Dock::Right => {
+                    egui::Panel::right("layers").resizable(true).default_size(280.0).min_size(240.0).frame(theme::panel_frame(10)).show(ui, |ui| panels::layers_panel(self, ui));
+                }
+                Dock::Left => {
+                    egui::Panel::left("layers-left").resizable(true).default_size(280.0).min_size(240.0).frame(theme::panel_frame(10)).show(ui, |ui| panels::layers_panel(self, ui));
+                }
+                Dock::Floating => {}
+            }
+        }
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG)).show(ui, |ui| {
+            let blocked = self.dialog.is_some();
+            match self.tabs.get_mut(self.active) {
+                Some(tab) => canvas::show(ui, tab, &mut self.ed, blocked),
+                None => {
+                    if let Some(a) = panels::welcome(ui) {
+                        match a {
+                            panels::WelcomeAction::New => self.dialog = Some(Dialog::new_document()),
+                            panels::WelcomeAction::Open => self.open_dialog(),
+                        }
+                    }
+                }
+            }
+        });
+
+        if !self.tabs.is_empty() && self.ed.settings.layers_dock == Dock::Floating {
+            let mut open = true;
+            egui::Window::new(format!("{} Camadas", icon::STACK))
+                .id(egui::Id::unique("layers-window"))
+                .open(&mut open)
+                .default_pos(ctx.content_rect().right_top() + egui::vec2(-320.0, 130.0))
+                .default_width(280.0)
+                .min_width(240.0)
+                .resizable(true)
+                .show(&ctx, |ui| panels::layers_panel(self, ui));
+            if !open {
+                self.ed.settings.layers_dock = Dock::Right;
+            }
+        }
+
+        dialogs::show(self, &ctx);
+        self.toasts(&ctx);
+
+        // Forget textures of layers that no longer exist.
+        self.ed.textures.set_smooth(self.ed.settings.smooth_zoom);
+        let alive: std::collections::HashSet<u64> = self.tabs.iter().flat_map(|t| t.doc.layers.iter().map(|l| l.id)).collect();
+        self.ed.textures.retain(&alive);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, SETTINGS_KEY, &self.ed.settings);
+    }
+}
+
+impl TexFlowApp {
+    pub fn confirm_quit(&mut self, ctx: &egui::Context) {
+        self.quit_confirmed = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+}
+
+pub fn color32(c: [u8; 4]) -> Color32 {
+    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+}

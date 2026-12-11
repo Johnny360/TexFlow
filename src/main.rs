@@ -1,0 +1,26 @@
+// Hide the console window on Windows release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod canvas;
+mod dialogs;
+mod doc;
+mod io;
+mod ops;
+mod panels;
+mod theme;
+
+fn main() -> eframe::Result {
+    // Files passed on the command line (e.g. "Open with TexFlow") open as tabs.
+    let files: Vec<std::path::PathBuf> = std::env::args_os().skip(1).map(Into::into).collect();
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("TexFlow")
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([900.0, 560.0])
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+    eframe::run_native("TexFlow", options, Box::new(|cc| Ok(Box::new(app::TexFlowApp::new(cc, files)))))
+}
