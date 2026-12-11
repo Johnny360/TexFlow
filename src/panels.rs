@@ -115,6 +115,12 @@ pub fn options_bar(app: &mut TexFlowApp, ui: &mut egui::Ui) {
                 })
                 .response
                 .on_hover_text("Fundo mostrado atrás das partes transparentes");
+            egui::containers::menu::MenuButton::new(icon::CARET_DOWN)
+                .config(sticky_menu())
+                .ui(ui, |ui| grid_settings(ui, s))
+                .0
+                .on_hover_text("Configurar a grade");
+            ui.toggle_value(&mut s.grid_show, format!("{} Grade", icon::GRID_NINE)).on_hover_text("Grade de referência (Ctrl+')");
         })
         .response
         .rect;
@@ -122,6 +128,12 @@ pub fn options_bar(app: &mut TexFlowApp, ui: &mut egui::Ui) {
     let left_rect = egui::Rect::from_min_max(bar.min, egui::pos2((bar.right() - right_w - 12.0).max(bar.left()), bar.bottom()));
     ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
         ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
+        // When the window is too narrow the options scroll sideways (mouse wheel or drag).
+        ui.style_mut().always_scroll_the_only_direction = true;
+        egui::ScrollArea::horizontal()
+            .id_salt("options-scroll")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+            .show(ui, |ui| ui.horizontal(|ui| {
         ui.spacing_mut().slider_width = 110.0;
         ui.label(RichText::new(app.ed.tool.icon()).size(16.0).color(theme::ACCENT));
         ui.label(RichText::new(app.ed.tool.title()).strong());
@@ -165,9 +177,11 @@ pub fn options_bar(app: &mut TexFlowApp, ui: &mut egui::Ui) {
                 target_picker(app, ui);
             }
             Tool::Select => {
+                selection_target(app, ui);
                 widgets::help(ui, "Arraste para selecionar.\nShift: soma à seleção · Alt: subtrai.\nClique fora: desmarca (ou Ctrl+D).\n\nAjustes, preenchimento, cópia, seamless e máscaras respeitam a seleção.");
             }
             Tool::Lasso => {
+                selection_target(app, ui);
                 widgets::help(ui, "Clique os pontos em volta da área (ou arraste à mão livre).\nFeche clicando no 1º ponto, com duplo clique ou Enter.\nBackspace: desfaz o último ponto · Esc: cancela.\nShift: soma à seleção · Alt: subtrai.\n\nDepois use \"Novo ajuste na seleção\" para ajustar só aquela área.");
             }
             Tool::Eyedropper => {
@@ -177,8 +191,63 @@ pub fn options_bar(app: &mut TexFlowApp, ui: &mut egui::Ui) {
                 widgets::help(ui, "Arraste para navegar.\nCom qualquer ferramenta: segure Espaço ou o botão do meio do mouse.\nRoda do mouse: zoom · Ctrl+0: enquadrar · Ctrl+1: 100%.");
             }
         }
+            }));
     });
     ui.allocate_rect(bar, egui::Sense::hover());
+}
+
+/// A menu that stays open while its fields are edited (closes on a click outside).
+pub fn sticky_menu() -> egui::containers::menu::MenuConfig {
+    egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+}
+
+/// Grid options (options bar and View menu).
+pub fn grid_settings(ui: &mut egui::Ui, s: &mut crate::app::Settings) {
+    use crate::app::GridMode;
+    ui.checkbox(&mut s.grid_show, "Mostrar grade  [Ctrl+']");
+    ui.add_enabled_ui(s.grid_show, |ui| {
+        ui.radio_value(&mut s.grid_mode, GridMode::Divisions, "Colunas × linhas");
+        ui.add_enabled_ui(s.grid_mode == GridMode::Divisions, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(18.0);
+                ui.add(egui::DragValue::new(&mut s.grid_cols).range(1..=256).prefix("colunas "));
+                ui.add(egui::DragValue::new(&mut s.grid_rows).range(1..=256).prefix("linhas "));
+            });
+        });
+        ui.radio_value(&mut s.grid_mode, GridMode::Cells, "Quadrados");
+        ui.add_enabled_ui(s.grid_mode == GridMode::Cells, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(18.0);
+                ui.add(egui::DragValue::new(&mut s.grid_cell).range(2..=4096).suffix(" px"));
+                for c in [16u32, 32, 64, 128, 256] {
+                    if ui.small_button(c.to_string()).clicked() {
+                        s.grid_cell = c;
+                    }
+                }
+            });
+        });
+        ui.separator();
+        ui.checkbox(&mut s.grid_snap, "Encaixar na grade ao mover e redimensionar");
+    });
+}
+
+/// With a mask as target, says that the selection goes into it (and lets the user turn it off).
+fn selection_target(app: &mut TexFlowApp, ui: &mut egui::Ui) {
+    let Some(l) = app.tabs.get(app.active).and_then(|t| t.doc.active_layer()) else { return };
+    let name = match app.ed.target {
+        Target::Pixels => return,
+        Target::LayerMask => "máscara da camada".to_owned(),
+        Target::AdjustmentMask(id) => match l.adjustment(id) {
+            Some(a) => format!("máscara de \"{}\"", a.name),
+            None => return,
+        },
+    };
+    let s = &mut app.ed.settings;
+    ui.toggle_value(&mut s.sel_to_mask, format!("{} Seleção vira {name}", icon::CIRCLE_HALF))
+        .on_hover_text("Ligado: cada área selecionada é somada à máscara (Alt subtrai).\nDesligado: seleção normal.");
+    if ui.button(format!("{} Voltar aos pixels", icon::IMAGE)).clicked() {
+        app.ed.target = Target::Pixels;
+    }
 }
 
 /// "Pintando em: pixels / máscara…" for the brush, eraser and bucket.
@@ -209,6 +278,8 @@ fn transform_options(app: &mut TexFlowApp, ui: &mut egui::Ui) {
         ui.label(RichText::new("Escolha uma camada destravada").color(theme::TEXT_DIM));
         return;
     };
+    let crop_mode = app.ed.settings.transform_crop;
+    let before = t.place;
     let p = &mut t.place;
     let (w0, h0) = (t.start.w, t.start.h);
     let mut w = p.w;
@@ -245,7 +316,14 @@ fn transform_options(app: &mut TexFlowApp, ui: &mut egui::Ui) {
     if ra.changed() {
         p.angle = deg.to_radians();
     }
-    let changed = t.place != t.start;
+    if crop_mode && (rw.changed() || rh.changed() || rp.changed()) {
+        t.crop = crate::canvas::recrop(t.crop, &before, &t.place);
+    }
+    let changed = t.changed();
+    ui.separator();
+    let s = &mut app.ed.settings;
+    ui.selectable_value(&mut s.transform_crop, false, format!("{} Esticar", icon::ARROWS_OUT)).on_hover_text("Mudar o tamanho estica / encolhe a imagem");
+    ui.selectable_value(&mut s.transform_crop, true, format!("{} Recortar", icon::CROP)).on_hover_text("Mudar o tamanho corta ou aumenta a área da camada, sem deformar a imagem");
     ui.separator();
     if ui.add_enabled(changed, egui::Button::new(format!("{} Aplicar", icon::CHECK_CIRCLE))).on_hover_text("Enter").clicked() {
         if let Some(tab) = app.tabs.get_mut(app.active) {
@@ -255,7 +333,7 @@ fn transform_options(app: &mut TexFlowApp, ui: &mut egui::Ui) {
     if ui.add_enabled(changed, egui::Button::new("Cancelar")).on_hover_text("Esc").clicked() {
         crate::canvas::cancel_transform(&mut app.ed);
     }
-    widgets::help(ui, "Arraste os cantos ou lados para mudar o tamanho.\nShift: mantém a proporção.\nCtrl ou Alt: muda a partir do centro.\nArraste por fora da caixa para girar (Shift = passos de 15°).\nArraste por dentro para mover.\n\nEnter aplica · Esc cancela · trocar de ferramenta também aplica.");
+    widgets::help(ui, "Arraste os cantos ou lados para mudar o tamanho.\nShift: mantém a proporção · Ctrl ou Alt: a partir do centro.\nArraste perto da caixa, por fora, para girar (Shift = passos de 15°).\nArraste por dentro para mover.\nClique numa imagem de outra camada para trocar para ela.\n\nEsticar: a imagem acompanha o tamanho. Recortar: a imagem fica igual e a caixa corta ou aumenta a área.\nCom Snap ou a grade ligados, a caixa gruda nas bordas da tela, de outras camadas e da grade.\n\nEnter aplica · Esc cancela · trocar de ferramenta também aplica.");
 }
 
 pub fn status_bar(app: &mut TexFlowApp, ui: &mut egui::Ui) {
@@ -584,7 +662,7 @@ pub fn layers_panel(app: &mut TexFlowApp, ui: &mut egui::Ui) {
             if let Target::AdjustmentMask(id) = t {
                 app.ed.adj_open = Some(id);
             }
-            if t != Target::Pixels && !matches!(app.ed.tool, Tool::Brush | Tool::Eraser | Tool::Fill) {
+            if t != Target::Pixels && !matches!(app.ed.tool, Tool::Brush | Tool::Eraser | Tool::Fill | Tool::Select | Tool::Lasso) {
                 app.ed.tool = Tool::Brush;
             }
         }
@@ -598,6 +676,8 @@ pub fn layers_panel(app: &mut TexFlowApp, ui: &mut egui::Ui) {
         Some(LayerAction::OpenAdj(i, id)) => {
             doc.select_layer(i, false);
             app.ed.adj_open = if app.ed.adj_open == Some(id) { None } else { Some(id) };
+            // An open adjustment is the one being edited: brushes and selections go to its mask.
+            app.ed.target = if app.ed.adj_open == Some(id) { Target::AdjustmentMask(id) } else { Target::Pixels };
         }
         Some(LayerAction::DeleteAdj(i, id)) => {
             doc.checkpoint("Excluir ajuste");
@@ -745,7 +825,7 @@ fn properties(app: &mut TexFlowApp, ui: &mut egui::Ui) {
 
     // ---- non-destructive adjustments
     ui.add_space(8.0);
-    widgets::section(ui, "Ajustes da camada", "Brilho, cor, saturação… sem estragar os pixels: dá para mudar ou apagar depois.\n\nCada ajuste tem a sua própria máscara. Exemplo num atlas de vegetação:\n1. Selecione uma árvore com o laço (L).\n2. \"Novo ajuste na seleção\" e mexa nos valores.\n3. Selecione outra árvore e crie outro ajuste.\n\nClique na miniatura branca do ajuste para pintar onde ele age.");
+    widgets::section(ui, "Ajustes da camada", "Brilho, cor, saturação… sem estragar os pixels: dá para mudar ou apagar depois.\n\nCada ajuste tem a sua própria máscara. Exemplo num atlas de vegetação:\n1. Selecione uma árvore com o laço (L).\n2. \"Novo ajuste na seleção\" e mexa nos valores.\n3. Com o ajuste aberto, cada área que você selecionar (retângulo ou laço) é somada à máscara dele; Alt subtrai.\n4. Para outra árvore com outro tom, crie outro ajuste.\n\nClique na miniatura branca do ajuste para pintar onde ele age.");
     ui.horizontal_wrapped(|ui| {
         let from_sel = doc.selection.is_some();
         let label = if from_sel { "Novo ajuste na seleção" } else { "Novo ajuste" };
@@ -755,8 +835,11 @@ fn properties(app: &mut TexFlowApp, ui: &mut egui::Ui) {
             let l = &mut doc.layers[doc.active];
             let a = crate::doc::Adjustment::new(format!("Ajuste {}", l.adjustments.len() + 1), selection_mask(&sel, l));
             app.ed.adj_open = Some(a.id);
+            // Like Photoshop: the selection became the mask. More areas picked now are added to it.
+            app.ed.target = Target::AdjustmentMask(a.id);
             l.adjustments.push(a);
             l.touch();
+            doc.selection = None;
         }
     });
     let open = app.ed.adj_open.and_then(|id| doc.layers[doc.active].adjustment(id).map(|a| (id, a.name.clone(), a.params, a.mask.is_some())));

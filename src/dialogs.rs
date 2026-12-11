@@ -459,6 +459,9 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
                     }
                 }
                 app.ed.adj_open = created;
+                if let Some(id) = created {
+                    app.ed.target = crate::doc::Target::AdjustmentMask(id);
+                }
                 return;
             }
             finish_live(app, s.orig.tab, &s.orig, out, closed)

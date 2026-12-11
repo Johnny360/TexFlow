@@ -4,9 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2, pos2, vec2};
 use egui_phosphor::regular as icon;
-use image::GrayImage;
+use image::{GrayImage, RgbaImage, imageops};
 
-use crate::app::{CanvasBg, Editor, Tab, Tool, layer_weight};
+use crate::app::{CanvasBg, Editor, GridMode, Settings, Tab, Tool, layer_weight};
 use crate::doc::{Document, IRect, Layer, Selection, Target};
 use crate::ops::atlas::{self, Guide};
 use crate::ops::paint;
@@ -23,6 +23,9 @@ const TEX_OPTIONS_SMOOTH: TextureOptions = TextureOptions { magnification: egui:
 
 const GUIDE: Color32 = Color32::from_rgb(0xFF, 0x9F, 0x1C);
 const BLOCK: Color32 = Color32::from_rgb(0xF0, 0x4D, 0x5E);
+const GRID: Color32 = Color32::from_rgba_premultiplied(0, 150, 190, 150);
+/// The whole layer: crop window in box-relative units (left, top, right, bottom).
+pub const FULL: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 struct Entry {
     rev: u64,
@@ -182,6 +185,31 @@ pub struct TransformState {
     pub layer_id: u64,
     pub start: Placement,
     pub place: Placement,
+    /// Where the layer pixels sit inside the box, in box units (`FULL` = they fill it).
+    /// Changes only in crop mode, where resizing the box cuts or extends the layer.
+    pub crop: [f32; 4],
+}
+
+impl TransformState {
+    pub fn new(layer_id: u64, p: Placement) -> Self {
+        Self { layer_id, start: p, place: p, crop: FULL }
+    }
+    pub fn changed(&self) -> bool {
+        self.place != self.start || self.crop != FULL
+    }
+}
+
+/// Keeps the layer pixels where they are in the document while the box goes from `from` to `to`
+/// (same angle).
+pub fn recrop(crop: [f32; 4], from: &Placement, to: &Placement) -> [f32; 4] {
+    let conv = |u: f32, v: f32| {
+        let (x, y) = from.to_doc((u - 0.5) * from.w, (v - 0.5) * from.h);
+        let (lx, ly) = to.to_local(x, y);
+        (lx / to.w + 0.5, ly / to.h + 0.5)
+    };
+    let (u0, v0) = conv(crop[0], crop[1]);
+    let (u1, v1) = conv(crop[2], crop[3]);
+    [u0, v0, u1, v1]
 }
 
 pub enum Drag {
@@ -190,7 +218,7 @@ pub enum Drag {
     Marquee { start: Pos2, current: Pos2 },
     Paint { last: (f32, f32) },
     Select { start: (i32, i32), current: (i32, i32), mode: SelMode },
-    Transform { handle: Handle, grab: Pos2, start: Placement },
+    Transform { handle: Handle, grab: Pos2, start: Placement, crop: [f32; 4] },
 }
 
 /// Visual feedback of the move tool for this frame.
@@ -318,8 +346,8 @@ pub fn show(ui: &mut egui::Ui, tab: &mut Tab, ed: &mut Editor, blocked: bool) {
         }
     }
 
-    let transforming = ed.transform.as_ref().map(|t| (t.layer_id, t.place));
-    let ids: Vec<(egui::TextureId, Rect, f32, Option<Placement>)> = doc
+    let transforming = ed.transform.as_ref().map(|t| (t.layer_id, (t.place, t.crop)));
+    let ids: Vec<(egui::TextureId, Rect, f32, Option<(Placement, [f32; 4])>)> = doc
         .layers
         .iter()
         .filter(|l| l.visible)
@@ -336,7 +364,7 @@ pub fn show(ui: &mut egui::Ui, tab: &mut Tab, ed: &mut Editor, blocked: bool) {
         for &(id, r, op, place) in &ids {
             let tint = Color32::WHITE.gamma_multiply(op);
             match place {
-                Some(pl) => draw_quad(&p, id, pl.corners().map(|c| xf.to_screen(c.0, c.1) + off), tint),
+                Some((pl, crop)) => draw_cropped(&p, id, &pl, crop, |x, y| xf.to_screen(x, y) + off, tint),
                 None => {
                     p.image(id, r.translate(off), uv, tint);
                 }
@@ -369,6 +397,21 @@ pub fn show(ui: &mut egui::Ui, tab: &mut Tab, ed: &mut Editor, blocked: bool) {
         }
     }
     painter.rect_stroke(doc_rect, 0.0, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Outside);
+
+    // Reference grid.
+    if ed.settings.grid_show {
+        let (xs, ys) = grid_lines(&ed.settings, doc.width, doc.height);
+        let gap = |v: &[f32]| v.windows(2).map(|w| w[1] - w[0]).fold(f32::MAX, f32::min) * xf.zoom;
+        if gap(&xs) >= 4.0 && gap(&ys) >= 4.0 {
+            let (w, h) = (doc.width as f32, doc.height as f32);
+            for &x in &xs {
+                painter.line_segment([xf.to_screen(x, 0.0), xf.to_screen(x, h)], Stroke::new(1.0, GRID));
+            }
+            for &y in &ys {
+                painter.line_segment([xf.to_screen(0.0, y), xf.to_screen(w, y)], Stroke::new(1.0, GRID));
+            }
+        }
+    }
 
     // Selected layers outline when moving.
     if ed.tool == Tool::Move {
@@ -517,9 +560,23 @@ fn target_badge(ui: &mut egui::Ui, rect: Rect, doc: &Document, ed: &mut Editor) 
         });
 }
 
-fn draw_quad(p: &egui::Painter, tex: egui::TextureId, c: [Pos2; 4], tint: Color32) {
+/// Draws the part of the layer that is inside its transform box.
+fn draw_cropped(p: &egui::Painter, tex: egui::TextureId, pl: &Placement, crop: [f32; 4], to_screen: impl Fn(f32, f32) -> Pos2, tint: Color32) {
+    let (u0, v0) = (crop[0].max(0.0), crop[1].max(0.0));
+    let (u1, v1) = (crop[2].min(1.0), crop[3].min(1.0));
+    if u1 <= u0 || v1 <= v0 {
+        return;
+    }
+    let corners = [(u0, v0), (u1, v0), (u1, v1), (u0, v1)].map(|(u, v)| {
+        let (x, y) = pl.to_doc((u - 0.5) * pl.w, (v - 0.5) * pl.h);
+        to_screen(x, y)
+    });
+    let uv = |u: f32, v: f32| pos2((u - crop[0]) / (crop[2] - crop[0]), (v - crop[1]) / (crop[3] - crop[1]));
+    draw_quad(p, tex, corners, [uv(u0, v0), uv(u1, v0), uv(u1, v1), uv(u0, v1)], tint);
+}
+
+fn draw_quad(p: &egui::Painter, tex: egui::TextureId, c: [Pos2; 4], uvs: [Pos2; 4], tint: Color32) {
     let mut mesh = egui::Mesh::with_texture(tex);
-    let uvs = [pos2(0.0, 0.0), pos2(1.0, 0.0), pos2(1.0, 1.0), pos2(0.0, 1.0)];
     for i in 0..4 {
         mesh.vertices.push(egui::epaint::Vertex { pos: c[i], uv: uvs[i], color: tint });
     }
@@ -565,6 +622,143 @@ fn pick_layer(doc: &Document, p: Pos2) -> Option<usize> {
     })
 }
 
+/// Like [`pick_layer`], ignoring layer `skip`.
+fn pick_other_layer(doc: &Document, p: Pos2, skip: usize) -> Option<usize> {
+    let (x, y) = (p.x.floor() as i32, p.y.floor() as i32);
+    doc.layers.iter().enumerate().rev().find_map(|(i, l)| {
+        let r = l.rect();
+        let inside = i != skip && l.visible && !l.locked && x >= r.x && y >= r.y && x < r.right() && y < r.bottom();
+        (inside && l.image.get_pixel((x - r.x) as u32, (y - r.y) as u32).0[3] > 8).then_some(i)
+    })
+}
+
+/// Alpha of the layer being transformed at document point `p`, where it is shown right now.
+fn transformed_alpha(l: &Layer, t: &TransformState, p: Pos2) -> u8 {
+    let (lx, ly) = t.place.to_local(p.x, p.y);
+    let (u, v) = (lx / t.place.w + 0.5, ly / t.place.h + 0.5);
+    let c = t.crop;
+    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+        return 0;
+    }
+    let (su, sv) = ((u - c[0]) / (c[2] - c[0]), (v - c[1]) / (c[3] - c[1]));
+    if !(0.0..1.0).contains(&su) || !(0.0..1.0).contains(&sv) {
+        return 0;
+    }
+    l.image.get_pixel((su * l.width() as f32) as u32, (sv * l.height() as f32) as u32).0[3]
+}
+
+/// Lines of the reference grid, in document pixels (both borders included).
+pub fn grid_lines(s: &Settings, w: u32, h: u32) -> (Vec<f32>, Vec<f32>) {
+    let split = |size: u32, n: u32| (0..=n.clamp(1, 512)).map(|k| k as f32 * size as f32 / n.clamp(1, 512) as f32).collect::<Vec<f32>>();
+    let cells = |size: u32, c: u32| {
+        let c = c.max(1);
+        let mut v: Vec<f32> = (0..=size / c).take(4097).map(|k| (k * c) as f32).collect();
+        if v.last() != Some(&(size as f32)) {
+            v.push(size as f32);
+        }
+        v
+    };
+    match s.grid_mode {
+        GridMode::Divisions => (split(w, s.grid_cols), split(h, s.grid_rows)),
+        GridMode::Cells => (cells(w, s.grid_cell), cells(h, s.grid_cell)),
+    }
+}
+
+/// What a moving / resizing layer can stick to: other visible layers and the canvas (snap),
+/// and the grid lines (grid snap). Layers in `skip` are ignored.
+fn snap_targets(doc: &Document, skip: &[usize], s: &Settings) -> Vec<IRect> {
+    let mut out = Vec::new();
+    if s.snap {
+        out.extend(doc.layers.iter().enumerate().filter(|(i, l)| !skip.contains(i) && l.visible).map(|(_, l)| l.rect()));
+        out.push(doc.bounds());
+    }
+    if s.grid_show && s.grid_snap {
+        let (xs, ys) = grid_lines(s, doc.width, doc.height);
+        let (w, h) = (doc.width as i32, doc.height as i32);
+        out.extend(xs.iter().map(|&x| IRect::new(x.round() as i32, 0, 0, h)));
+        out.extend(ys.iter().map(|&y| IRect::new(0, y.round() as i32, w, 0)));
+    }
+    out
+}
+
+/// Sticks the edges being dragged to the nearest target edge (axis-aligned boxes only).
+fn snap_scale(p: Placement, sx: i8, sy: i8, center: bool, keep: bool, targets: &[IRect], thr: f32) -> Placement {
+    let xs: Vec<f32> = targets.iter().flat_map(|t| [t.x as f32, t.right() as f32]).collect();
+    let ys: Vec<f32> = targets.iter().flat_map(|t| [t.y as f32, t.bottom() as f32]).collect();
+    let near = |v: f32, list: &[f32]| list.iter().map(|&e| e - v).filter(|d| d.abs() <= thr).min_by(|a, b| a.abs().total_cmp(&b.abs()));
+    let (l, r, t, b) = (p.cx - p.w / 2.0, p.cx + p.w / 2.0, p.cy - p.h / 2.0, p.cy + p.h / 2.0);
+    // How much the size would grow to put a dragged edge on a target, and how far that edge moves.
+    let grow = |s: i8, lo: f32, hi: f32, list: &[f32]| -> Option<(f32, f32)> {
+        match (s, center) {
+            (0, _) => None,
+            (_, true) => {
+                let a = near(hi, list).map(|d| (2.0 * d, d.abs()));
+                let b = near(lo, list).map(|d| (-2.0 * d, d.abs()));
+                [a, b].into_iter().flatten().min_by(|x, y| x.1.total_cmp(&y.1))
+            }
+            (s, false) if s > 0 => near(hi, list).map(|d| (d, d.abs())),
+            _ => near(lo, list).map(|d| (-d, d.abs())),
+        }
+    };
+    let gx = grow(sx, l, r, &xs);
+    let gy = grow(sy, t, b, &ys);
+    let (mut w, mut h) = (p.w, p.h);
+    if keep {
+        let ratio = p.w / p.h;
+        match (gx, gy) {
+            (Some(x), Some(y)) if x.1 <= y.1 => w += x.0,
+            (_, Some(y)) => h += y.0,
+            (Some(x), None) => w += x.0,
+            (None, None) => {}
+        }
+        if w != p.w {
+            h = w / ratio;
+        } else if h != p.h {
+            w = h * ratio;
+        }
+    } else {
+        w += gx.map_or(0.0, |g| g.0);
+        h += gy.map_or(0.0, |g| g.0);
+    }
+    let (w, h) = (w.round().max(1.0), h.round().max(1.0));
+    let cx = if sx == 0 || center { p.cx } else if sx > 0 { l + w / 2.0 } else { r - w / 2.0 };
+    let cy = if sy == 0 || center { p.cy } else if sy > 0 { t + h / 2.0 } else { b - h / 2.0 };
+    Placement { cx, cy, w, h, ..p }
+}
+
+/// Writes a finished selection into the mask being edited, or makes it the selection.
+/// On a mask: Shift adds, Alt subtracts; a plain selection adds too, except on a mask that still
+/// covers everything, which it replaces (the first area you pick is the mask).
+fn select_or_mask(doc: &mut Document, target: Target, to_mask: bool, new: GrayImage, mode: SelMode) {
+    let editable = doc.active_layer().is_some_and(|l| !l.locked);
+    if to_mask && target != Target::Pixels && editable {
+        doc.checkpoint("Máscara pela seleção");
+        let (dw, dh) = (doc.width as i32, doc.height as i32);
+        let l = doc.active_layer_mut().unwrap();
+        let (lx, ly) = (l.x, l.y);
+        if let Some(m) = l.target_mask_mut(target) {
+            let full = m.pixels().all(|p| p.0[0] == 255);
+            let mode = match mode {
+                SelMode::Replace if full => SelMode::Replace,
+                SelMode::Replace => SelMode::Add,
+                m => m,
+            };
+            for (x, y, px) in m.enumerate_pixels_mut() {
+                let (dx, dy) = (x as i32 + lx, y as i32 + ly);
+                let s = if dx >= 0 && dy >= 0 && dx < dw && dy < dh { new.get_pixel(dx as u32, dy as u32).0[0] } else { 0 };
+                px.0[0] = match mode {
+                    SelMode::Replace => s,
+                    SelMode::Add => px.0[0].max(s),
+                    SelMode::Subtract => px.0[0].min(255 - s),
+                };
+            }
+            l.touch();
+            return;
+        }
+    }
+    apply_selection(doc, new, mode);
+}
+
 fn sel_mode(ctx: &egui::Context) -> SelMode {
     ctx.input(|i| if i.modifiers.alt { SelMode::Subtract } else if i.modifiers.shift { SelMode::Add } else { SelMode::Replace })
 }
@@ -595,19 +789,15 @@ fn sync_transform(doc: &mut Document, ed: &mut Editor) {
     match (&ed.transform, active) {
         (Some(t), Some((id, r))) if t.layer_id == id => {
             // The layer was moved some other way (panel, undo…): follow it.
-            if t.place == t.start && Placement::from_rect(r) != t.start {
-                let p = Placement::from_rect(r);
-                ed.transform = Some(TransformState { layer_id: id, start: p, place: p });
+            if !t.changed() && Placement::from_rect(r) != t.start {
+                ed.transform = Some(TransformState::new(id, Placement::from_rect(r)));
             }
         }
         (_, active) => {
             if ed.transform.is_some() {
                 commit_transform(doc, ed);
             }
-            ed.transform = active.map(|(id, r)| {
-                let p = Placement::from_rect(r);
-                TransformState { layer_id: id, start: p, place: p }
-            });
+            ed.transform = active.map(|(id, r)| TransformState::new(id, Placement::from_rect(r)));
         }
     }
 }
@@ -615,7 +805,7 @@ fn sync_transform(doc: &mut Document, ed: &mut Editor) {
 /// Applies the pending transform to the layer pixels (and its masks).
 pub fn commit_transform(doc: &mut Document, ed: &mut Editor) {
     let Some(t) = ed.transform.take() else { return };
-    if t.place == t.start {
+    if !t.changed() {
         if ed.tool == Tool::Transform {
             ed.transform = Some(t);
         }
@@ -624,15 +814,39 @@ pub fn commit_transform(doc: &mut Document, ed: &mut Editor) {
     let Some(i) = doc.layers.iter().position(|l| l.id == t.layer_id) else { return };
     doc.checkpoint("Transformar");
     let l = &mut doc.layers[i];
-    let (img, x, y) = transform::render_rgba(&l.image, &t.place);
     let place = t.place;
-    l.map_all(|_| img.clone(), |m| transform::render_gray(m, &place));
-    l.x = x;
-    l.y = y;
+    if t.crop == FULL {
+        let (img, x, y) = transform::render_rgba(&l.image, &place);
+        l.map_all(|_| img.clone(), |m| transform::render_gray(m, &place));
+        l.x = x;
+        l.y = y;
+    } else {
+        // Crop mode: scale the pixels to their own size, cut / pad them to the box, then rotate.
+        let (bw, bh) = (place.w.round().max(1.0) as u32, place.h.round().max(1.0) as u32);
+        let c = t.crop;
+        let (cw, ch) = (((c[2] - c[0]) * place.w).round().max(1.0) as u32, ((c[3] - c[1]) * place.h).round().max(1.0) as u32);
+        let (ox, oy) = ((c[0] * place.w).round() as i64, (c[1] * place.h).round() as i64);
+        let fit_rgba = |img: &RgbaImage| {
+            let s = if img.dimensions() == (cw, ch) { img.clone() } else { imageops::resize(img, cw, ch, imageops::FilterType::CatmullRom) };
+            let mut out = RgbaImage::new(bw, bh);
+            imageops::replace(&mut out, &s, ox, oy);
+            out
+        };
+        let fit_gray = |img: &GrayImage| {
+            let s = if img.dimensions() == (cw, ch) { img.clone() } else { imageops::resize(img, cw, ch, imageops::FilterType::CatmullRom) };
+            let mut out = GrayImage::new(bw, bh);
+            imageops::replace(&mut out, &s, ox, oy);
+            out
+        };
+        let (img, x, y) = transform::render_rgba(&fit_rgba(&l.image), &place);
+        l.map_all(|_| img.clone(), |m| transform::render_gray(&fit_gray(m), &place));
+        l.x = x;
+        l.y = y;
+    }
+    let l = &mut doc.layers[i];
     if ed.tool == Tool::Transform {
         // Keep the box on the result so the user can keep adjusting.
-        let p = Placement::from_rect(l.rect());
-        ed.transform = Some(TransformState { layer_id: l.id, start: p, place: p });
+        ed.transform = Some(TransformState::new(l.id, Placement::from_rect(l.rect())));
     }
 }
 
@@ -640,6 +854,7 @@ pub fn commit_transform(doc: &mut Document, ed: &mut Editor) {
 pub fn cancel_transform(ed: &mut Editor) {
     if let Some(t) = &mut ed.transform {
         t.place = t.start;
+        t.crop = FULL;
     }
 }
 
@@ -666,6 +881,14 @@ fn hit_handle(p: &Placement, xf: &Xf, s: Pos2) -> Option<Handle> {
     }
     // Anywhere outside the box: rotate.
     Some(Handle::Rotate)
+}
+
+/// Close enough to the box that a drag outside it means "rotate", even over another layer.
+fn near_box(p: &Placement, xf: &Xf, s: Pos2) -> bool {
+    let d = xf.to_doc(s);
+    let (lx, ly) = p.to_local(d.x, d.y);
+    let m = 28.0 / xf.zoom;
+    lx.abs() <= p.w / 2.0 + m && ly.abs() <= p.h / 2.0 + m
 }
 
 /// New placement while dragging a handle. `shift` keeps the proportion (or snaps rotation to 15°),
@@ -792,9 +1015,8 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
                     let current = layers[1..].iter().fold(doc.layers[layers[0]].rect(), |acc, &i| acc.union(&doc.layers[i].rect()));
                     let mut want = IRect { x: group0.x + dx, y: group0.y + dy, ..group0 };
                     let others: Vec<IRect> = doc.layers.iter().enumerate().filter(|(i, l)| !layers.contains(i) && l.visible).map(|(_, l)| l.rect()).collect();
-                    let mut targets = others.clone();
-                    targets.push(doc.bounds());
-                    if settings.snap {
+                    let targets = snap_targets(doc, layers, &settings);
+                    if !targets.is_empty() {
                         let (x, y) = atlas::snap(want, &targets, (settings.snap_distance / xf.zoom).ceil() as i32);
                         want.x = x;
                         want.y = y;
@@ -810,9 +1032,7 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
                         }
                         want = r;
                     }
-                    if settings.snap {
-                        fb.guides = atlas::aligned_edges(want, &targets);
-                    }
+                    fb.guides = atlas::aligned_edges(want, &targets);
                     let (mx, my) = (want.x - group0.x, want.y - group0.y);
                     for (k, &i) in layers.iter().enumerate() {
                         doc.layers[i].x = starts[k].0 + mx;
@@ -846,22 +1066,58 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
         }
 
         Tool::Transform => {
-            if let Some(t) = &ed.transform {
-                if pressed && ed.drag.is_none() {
-                    if let (Some(p), Some(s)) = (origin, ctx.input(|i| i.pointer.press_origin())) {
-                        if let Some(h) = hit_handle(&t.place, xf, s) {
-                            ed.drag = Some(Drag::Transform { handle: h, grab: p, start: t.place });
-                        }
+            if pressed && ed.drag.is_none() {
+                if let (Some(t), Some(p), Some(s)) = (ed.transform.clone(), origin, ctx.input(|i| i.pointer.press_origin())) {
+                    let handle = hit_handle(&t.place, xf, s);
+                    // A click on another layer's pixels picks that layer (like auto-select), unless it
+                    // is on a handle, on the visible pixels of this layer, or right next to the box.
+                    let active = doc.layers.iter().position(|l| l.id == t.layer_id);
+                    let other = active.and_then(|a| pick_other_layer(doc, p, a));
+                    let own = active.is_some_and(|a| transformed_alpha(&doc.layers[a], &t, p) > 8);
+                    let switch = match handle {
+                        Some(Handle::Scale(..)) => None,
+                        Some(Handle::Move) if own => None,
+                        Some(Handle::Rotate) if near_box(&t.place, xf, s) => None,
+                        _ => other,
+                    };
+                    if let Some(i) = switch {
+                        commit_transform(doc, ed);
+                        doc.select_layer(i, false);
+                        let pl = Placement::from_rect(doc.layers[i].rect());
+                        ed.transform = Some(TransformState::new(doc.layers[i].id, pl));
+                        ed.drag = Some(Drag::Transform { handle: Handle::Move, grab: p, start: pl, crop: FULL });
+                    } else if let Some(h) = handle {
+                        ed.drag = Some(Drag::Transform { handle: h, grab: p, start: t.place, crop: t.crop });
                     }
                 }
-                if let (Some(Drag::Transform { handle, grab, start }), Some(p)) = (&ed.drag, pointer) {
-                    // The chain button keeps the proportion on corners; Shift does it anywhere.
-                    let corner = matches!(handle, Handle::Scale(x, y) if *x != 0 && *y != 0);
-                    let keep = shift || (corner && ed.settings.transform_keep_ratio);
-                    let place = drag_transform(*handle, *start, *grab, p, keep, ctrl || alt);
-                    if let Some(t) = &mut ed.transform {
-                        t.place = place;
+            }
+            if let (Some(Drag::Transform { handle, grab, start, crop }), Some(p), Some(t)) = (&ed.drag, pointer, &ed.transform) {
+                // The chain button keeps the proportion on corners; Shift does it anywhere.
+                let corner = matches!(handle, Handle::Scale(x, y) if *x != 0 && *y != 0);
+                let keep = shift || (corner && settings.transform_keep_ratio);
+                let center = ctrl || alt;
+                let mut place = drag_transform(*handle, *start, *grab, p, keep, center);
+                // Snap to the canvas, other layers and the grid while moving or resizing.
+                let skip: Vec<usize> = doc.layers.iter().position(|l| l.id == t.layer_id).into_iter().collect();
+                let targets = snap_targets(doc, &skip, &settings);
+                if !targets.is_empty() && place.is_axis_aligned() {
+                    let thr = settings.snap_distance / xf.zoom;
+                    match *handle {
+                        Handle::Move => {
+                            let b = place.bounds();
+                            let (x, y) = atlas::snap(b, &targets, thr.ceil() as i32);
+                            place.cx += (x - b.x) as f32;
+                            place.cy += (y - b.y) as f32;
+                        }
+                        Handle::Scale(sx, sy) => place = snap_scale(place, sx, sy, center, keep, &targets, thr),
+                        Handle::Rotate => {}
                     }
+                    fb.guides = atlas::aligned_edges(place.bounds(), &targets);
+                }
+                let new_crop = if settings.transform_crop && matches!(handle, Handle::Scale(..)) { recrop(*crop, start, &place) } else { *crop };
+                if let Some(t) = &mut ed.transform {
+                    t.place = place;
+                    t.crop = new_crop;
                 }
             }
             if !primary_down && matches!(ed.drag, Some(Drag::Transform { .. })) {
@@ -955,7 +1211,7 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
                 if let Some(Drag::Select { start, current, mode }) = ed.drag.take() {
                     let r = IRect::from_points(start, current);
                     if let Some(s) = Selection::rect(doc.width, doc.height, r) {
-                        apply_selection(doc, (*s.mask).clone(), mode);
+                        select_or_mask(doc, ed.target, settings.sel_to_mask, (*s.mask).clone(), mode);
                     }
                 } else if resp.clicked_by(egui::PointerButton::Primary) && doc.selection.is_some() {
                     doc.checkpoint("Desmarcar");
@@ -1006,7 +1262,7 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
                 let pts: Vec<(f32, f32)> = ed.lasso.drain(..).map(|p| (p.x, p.y)).collect();
                 if pts.len() >= 3 {
                     let m = transform::fill_polygon(doc.width, doc.height, &pts);
-                    apply_selection(doc, m, ed.lasso_mode);
+                    select_or_mask(doc, ed.target, settings.sel_to_mask, m, ed.lasso_mode);
                 }
             }
         }
@@ -1036,5 +1292,81 @@ fn stroke(doc: &mut Document, target: Target, brush: &paint::Brush, color: [u8; 
     }
     if let Some(c) = changed.filter(|c| !c.is_empty()) {
         l.mark_dirty(c);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Luma, Rgba};
+
+    #[test]
+    fn resize_snaps_dragged_edge_to_canvas() {
+        // Box 0..600 wide, dragging the right edge to 515: it sticks to the 512 canvas edge.
+        let p = Placement { cx: 257.5, cy: 50.0, w: 515.0, h: 100.0, angle: 0.0 };
+        let canvas = [IRect::new(0, 0, 512, 512)];
+        let s = snap_scale(p, 1, 0, false, false, &canvas, 8.0);
+        assert_eq!((s.cx - s.w / 2.0, s.w, s.h), (0.0, 512.0, 100.0));
+        // Keeping the proportion scales the other side too.
+        let k = snap_scale(p, 1, 1, false, true, &canvas, 8.0);
+        assert_eq!(k.w, 512.0);
+        assert_eq!(k.h, (512.0f32 * 100.0 / 515.0).round());
+        // Far away: untouched.
+        let far = snap_scale(Placement { w: 400.0, cx: 200.0, ..p }, 1, 0, false, false, &canvas, 8.0);
+        assert_eq!(far.w, 400.0);
+    }
+
+    #[test]
+    fn crop_keeps_pixels_in_place() {
+        let from = Placement { cx: 50.0, cy: 50.0, w: 100.0, h: 100.0, angle: 0.0 };
+        // Right edge pulled in to x = 60: the box is 60 wide, the pixels still span 0..100.
+        let to = Placement { cx: 30.0, cy: 50.0, w: 60.0, h: 100.0, angle: 0.0 };
+        let c = recrop(FULL, &from, &to);
+        assert!((c[0] - 0.0).abs() < 1e-5 && (c[2] - 100.0 / 60.0).abs() < 1e-5, "{c:?}");
+    }
+
+    #[test]
+    fn crop_mode_commit_cuts_instead_of_stretching() {
+        let mut doc = Document::new("t", 100, 100);
+        let img = RgbaImage::from_fn(100, 100, |x, _| if x < 50 { Rgba([255, 0, 0, 255]) } else { Rgba([0, 0, 255, 255]) });
+        doc.add_layer(Layer::new("a", img));
+        let id = doc.layers[doc.active].id;
+        let mut ed = Editor::new(Settings::default());
+        let from = Placement::from_rect(doc.layers[doc.active].rect());
+        let to = Placement { cx: 30.0, cy: 50.0, w: 60.0, h: 100.0, angle: 0.0 };
+        ed.transform = Some(TransformState { layer_id: id, start: from, place: to, crop: recrop(FULL, &from, &to) });
+        commit_transform(&mut doc, &mut ed);
+        let l = &doc.layers[doc.active];
+        assert_eq!((l.x, l.width(), l.height()), (0, 60, 100));
+        assert_eq!(l.image.get_pixel(10, 10).0, [255, 0, 0, 255]);
+        assert_eq!(l.image.get_pixel(55, 10).0, [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn grid_lines_divide_the_canvas() {
+        let s = Settings { grid_mode: GridMode::Divisions, grid_cols: 4, grid_rows: 2, ..Settings::default() };
+        let (xs, ys) = grid_lines(&s, 512, 256);
+        assert_eq!(xs, vec![0.0, 128.0, 256.0, 384.0, 512.0]);
+        assert_eq!(ys, vec![0.0, 128.0, 256.0]);
+        let s = Settings { grid_mode: GridMode::Cells, grid_cell: 100, ..Settings::default() };
+        assert_eq!(grid_lines(&s, 250, 100).0, vec![0.0, 100.0, 200.0, 250.0]);
+    }
+
+    #[test]
+    fn selections_add_up_in_an_adjustment_mask() {
+        let mut doc = Document::new("t", 10, 10);
+        doc.add_layer(Layer::new("a", RgbaImage::from_pixel(10, 10, Rgba([9, 9, 9, 255]))));
+        let a = crate::doc::Adjustment::new("aj", None);
+        let id = a.id;
+        doc.layers[doc.active].adjustments.push(a);
+        let t = Target::AdjustmentMask(id);
+        let left = GrayImage::from_fn(10, 10, |x, _| Luma([if x < 3 { 255 } else { 0 }]));
+        let right = GrayImage::from_fn(10, 10, |x, _| Luma([if x >= 7 { 255 } else { 0 }]));
+        // First area replaces the "everywhere" mask, the second one is added.
+        select_or_mask(&mut doc, t, true, left, SelMode::Replace);
+        select_or_mask(&mut doc, t, true, right, SelMode::Replace);
+        let m = doc.layers[doc.active].adjustment(id).unwrap().mask.clone().unwrap();
+        assert_eq!([m.get_pixel(1, 0).0[0], m.get_pixel(5, 0).0[0], m.get_pixel(8, 0).0[0]], [255, 0, 255]);
+        assert!(doc.selection.is_none());
     }
 }

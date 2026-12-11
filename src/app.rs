@@ -33,6 +33,15 @@ impl Dock {
     }
 }
 
+/// How the reference grid is laid out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GridMode {
+    /// N columns × M rows over the whole canvas.
+    Divisions,
+    /// Square cells of a fixed size in pixels.
+    Cells,
+}
+
 /// What is shown behind transparent pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CanvasBg {
@@ -149,6 +158,17 @@ pub struct Settings {
     /// Height of the layer list in the layers panel.
     pub layer_list_height: f32,
     pub transform_keep_ratio: bool,
+    /// Resizing the transform box crops / extends the layer instead of stretching it.
+    pub transform_crop: bool,
+    pub grid_show: bool,
+    pub grid_mode: GridMode,
+    pub grid_cols: u32,
+    pub grid_rows: u32,
+    pub grid_cell: u32,
+    /// Moving and resizing also stick to the grid lines.
+    pub grid_snap: bool,
+    /// While a mask is the target, a finished selection is written into that mask.
+    pub sel_to_mask: bool,
     pub jpeg_quality: u8,
     pub fill_tolerance: u8,
     pub brush_size: f32,
@@ -175,6 +195,14 @@ impl Default for Settings {
             mask_overlay: true,
             layer_list_height: 260.0,
             transform_keep_ratio: false,
+            transform_crop: false,
+            grid_show: false,
+            grid_mode: GridMode::Divisions,
+            grid_cols: 4,
+            grid_rows: 4,
+            grid_cell: 64,
+            grid_snap: true,
+            sel_to_mask: true,
             jpeg_quality: 92,
             fill_tolerance: 16,
             brush_size: b.size,
@@ -240,6 +268,27 @@ pub struct Editor {
     pub clip: Option<(RgbaImage, i32, i32)>,
 }
 
+impl Editor {
+    pub fn new(settings: Settings) -> Self {
+        Editor {
+            tool: Tool::Move,
+            settings,
+            textures: Textures::default(),
+            drag: None,
+            target: Target::Pixels,
+            transform: None,
+            lasso: Vec::new(),
+            lasso_mode: canvas::SelMode::Replace,
+            dock_drag: false,
+            adj_open: None,
+            float_pos: None,
+            cursor_doc: None,
+            renaming: None,
+            clip: None,
+        }
+    }
+}
+
 pub struct Toast {
     text: String,
     error: bool,
@@ -267,22 +316,7 @@ impl TexFlowApp {
         let mut app = Self {
             tabs: Vec::new(),
             active: 0,
-            ed: Editor {
-                tool: Tool::Move,
-                settings,
-                textures: Textures::default(),
-                drag: None,
-                target: Target::Pixels,
-                transform: None,
-                lasso: Vec::new(),
-                lasso_mode: canvas::SelMode::Replace,
-                dock_drag: false,
-                adj_open: None,
-                float_pos: None,
-                cursor_doc: None,
-                renaming: None,
-                clip: None,
-            },
+            ed: Editor::new(settings),
             dialog: None,
             toasts: Vec::new(),
             quit_confirmed: false,
@@ -656,6 +690,9 @@ impl TexFlowApp {
         if sc(cmd, Key::T) {
             self.ed.tool = Tool::Transform;
         }
+        if sc(cmd, Key::Quote) {
+            self.ed.settings.grid_show = !self.ed.settings.grid_show;
+        }
         for t in Tool::ALL {
             if sc(Modifiers::NONE, t.key()) {
                 self.ed.tool = t;
@@ -878,6 +915,10 @@ impl TexFlowApp {
                 ui.label(RichText::new("Só muda a tela, não a textura").small().color(theme::TEXT_DIM));
                 ui.checkbox(&mut self.ed.settings.tile_preview, "Prévia repetida (tile)  [Shift+T]");
                 ui.checkbox(&mut self.ed.settings.show_guides, "Guias de encaixe e bloqueio ao mover");
+                // Number fields inside: only a click outside closes it.
+                egui::containers::menu::SubMenuButton::new(format!("{} Grade", icon::GRID_NINE))
+                    .config(crate::panels::sticky_menu())
+                    .ui(ui, |ui| crate::panels::grid_settings(ui, &mut self.ed.settings));
                 ui.checkbox(&mut self.ed.settings.mask_overlay, "Mostrar máscara em vermelho ao pintá-la");
                 ui.checkbox(&mut self.ed.settings.smooth_zoom, "Anti-aliasing da visualização")
                     .on_hover_text("Só muda como a imagem aparece na tela com zoom alto. Não altera a textura nem a exportação.");

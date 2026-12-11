@@ -20,10 +20,11 @@ TexFlow é para quem mexe com texturas de jogos e 3D e quer resolver as coisas r
 | 🗂️ | **Abas** | Vários documentos abertos ao mesmo tempo (`Ctrl+Tab` alterna, `Ctrl+W` fecha) |
 | 🧱 | **Camadas** | Visibilidade, opacidade, travar, reordenar, duplicar, mesclar, renomear (duplo clique). Seleção de várias com `Shift+clique` ou arrastando um retângulo no vazio |
 | 🎭 | **Máscaras de camada** | Escondem partes da camada sem apagar pixels. Miniatura na lista, contorno vermelho no canvas; pinte com o pincel (mostra) e a borracha (esconde) |
-| 🎛️ | **Ajustes não destrutivos** | Vários ajustes por camada, cada um com a sua máscara: ex. num atlas de vegetação, um tom para cada árvore. Dá para editar, esconder, pintar a máscara ou mesclar depois |
+| 🎛️ | **Ajustes não destrutivos** | Vários ajustes por camada, cada um com a sua máscara: ex. num atlas de vegetação, um tom para cada árvore. Com o ajuste aberto, cada seleção (retângulo ou laço) é **somada à máscara** dele (`Alt` subtrai), como no Photoshop. Dá para editar, esconder, pintar a máscara ou mesclar depois |
 | 🔺 | **Laço poligonal** (`L`) | Clique os pontos em volta da área (ou arraste à mão livre); feche no 1º ponto, com duplo clique ou `Enter` |
-| 📐 | **Transformar** (`Ctrl+T`) | Alças nos cantos e lados: `Shift` mantém a proporção, `Ctrl`/`Alt` escala do centro; arraste por fora da caixa para girar (`Shift` = 15°). Também por valores (L, A, %, ângulo) |
-| 🧲 | **Modo snap** | Ao mover, as imagens grudam nas bordas umas das outras e da tela; uma **linha laranja** mostra o encaixe |
+| 📐 | **Transformar** (`Ctrl+T`) | Alças nos cantos e lados: `Shift` mantém a proporção, `Ctrl`/`Alt` escala do centro; arraste perto da caixa, por fora, para girar (`Shift` = 15°). Também por valores (L, A, %, ângulo). Clicar na imagem de outra camada troca para ela. **Esticar** ou **Recortar**: no modo recortar, mudar o tamanho corta ou aumenta a área sem deformar a imagem |
+| 🧲 | **Modo snap** | Ao mover e ao redimensionar (também no Transformar), as imagens grudam nas bordas umas das outras e da tela; uma **linha laranja** mostra o encaixe |
+| #️⃣ | **Grade** (`Ctrl+'`) | Grade de referência em colunas × linhas ou em quadrados de N px; com "Encaixar na grade", mover e redimensionar grudam nas linhas |
 | 🚧 | **Sem sobreposição** | As imagens não atravessam umas às outras ao arrastar; um **cadeado vermelho** mostra onde travou |
 | 🔲 | **Organizar como atlas** | Compacto (MaxRects), **faixas horizontais** (trim sheet), **faixas verticais** ou **grade**. Pode preencher a faixa repetindo a textura (reduzida para caber N vezes) ou esticando, e usar só as camadas selecionadas |
 | 🔂 | **Repetir / clonar** | Repete a camada ao lado, embaixo ou nos dois sentidos, até encher a tela ou N vezes |
@@ -63,8 +64,9 @@ Para importar imagens como camadas, basta arrastá-las para a janela. Depois, **
 | `[` / `]` | Tamanho do pincel | `Ctrl+0` / `Ctrl+1` | Enquadrar / 100% |
 | `X` | Trocar cores | `Del` | Apagar conteúdo |
 | `Shift+T` | Prévia repetida | `Shift` ao mover | Travar eixo |
+| `Ctrl+'` | Mostrar / esconder a grade | `Shift` / `Alt` ao selecionar | Somar / subtrair da seleção ou da máscara |
 
-Roda do mouse dá zoom e o botão do meio arrasta a tela.
+Roda do mouse dá zoom e o botão do meio arrasta a tela. Se a janela for estreita, a roda em cima da barra de opções a rola para o lado.
 
 ## Formato `.texf`
 
