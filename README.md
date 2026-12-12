@@ -123,17 +123,6 @@ src/
 
 Bibliotecas principais: [egui/eframe](https://github.com/emilk/egui) (interface), [image](https://github.com/image-rs/image) (formatos), [psd](https://github.com/chinedufn/psd), [rayon](https://github.com/rayon-rs/rayon), [zip](https://github.com/zip-rs/zip2), [rfd](https://github.com/PolyMeilex/rfd) e [egui-phosphor](https://github.com/amPerl/egui-phosphor) (ícones).
 
-## Próximos passos
-
-- [ ] Remoção de fundo com IA (ONNX Runtime via [`ort`](https://github.com/pykeio/ort) + [BiRefNet](https://github.com/ZhengPeng7/BiRefNet) / U²-Net, com o modelo baixado sob demanda)
-- [ ] Exportar DDS com compressão BC1–BC7 ([`image_dds`](https://github.com/ScanMountGoat/image_dds))
-- [ ] Composição dos modos de mistura na GPU
-- [ ] Varinha mágica
-- [ ] Seamless por síntese de textura (sem a "mancha" do cross-fade)
-- [ ] Visualizar um canal isolado no canvas
-- [ ] Interface em inglês (i18n)
-- [ ] Instaladores para Windows, Linux e macOS
-
 Contribuições são bem-vindas: abra uma issue ou um pull request.
 
 ## Licença
