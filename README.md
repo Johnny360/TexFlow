@@ -2,96 +2,102 @@
 
 # TexFlow
 
-**Editor de texturas rápido, leve e de código aberto.**
-*A fast, lightweight, open-source texture editor.*
+**A fast, lightweight, open-source texture editor.**
 
-Feito em Rust · um único executável · sem instalar nada
+Written in Rust · a single executable · nothing to install
+
+[Download for Windows](https://github.com/Johnny360/TexFlow/releases/latest)
 
 </div>
 
 ---
 
-TexFlow é para quem mexe com texturas de jogos e 3D e quer resolver as coisas rápido: montar um atlas, deixar uma textura seamless, tirar o fundo de um ícone, separar ou juntar canais, sem abrir um editor pesado.
+TexFlow is for people who work with game and 3D textures and want to get things done quickly: build an atlas, make a texture seamless, remove the background of an icon, split or pack channels, without opening a heavy editor.
 
-## Recursos
+The interface is in **English** and **Portuguese** (chosen from your system language; change it on the welcome screen or in View → Language).
 
-| | Recurso | Como usar |
+## Features
+
+| | Feature | How to use it |
 |---|---|---|
-| 🗂️ | **Abas** | Vários documentos abertos ao mesmo tempo (`Ctrl+Tab` alterna, `Ctrl+W` fecha) |
-| 🧱 | **Camadas** | Visibilidade, opacidade (digite ou arraste o % na própria linha), travar, reordenar, duplicar, mesclar, renomear (duplo clique). Seleção de várias com `Shift+clique` ou arrastando um retângulo no vazio. Seta para recolher os ajustes da camada |
-| 🌗 | **Modos de mistura** | Normal, Multiplicar, Tela, Sobrepor, Luz suave, Adição, Subtração, Escurecer, Clarear e Diferença: clique no nome pequeno ao lado do cadeado |
-| 🖱️ | **Menu do botão direito** | Na tela ou na lista de camadas: transformar, duplicar, excluir, espelhar, girar 90°, modo de mistura, travar transparência, mesclar, nova camada da seleção, exportar |
-| 🎭 | **Máscaras de camada** | Escondem partes da camada sem apagar pixels. Miniatura na lista, contorno vermelho no canvas; pinte com o pincel (mostra) e a borracha (esconde) |
-| 🎛️ | **Ajustes não destrutivos** | Vários ajustes por camada, cada um com a sua máscara: ex. num atlas de vegetação, um tom para cada árvore. Com o ajuste aberto, cada seleção é **somada à máscara** dele (`Alt` subtrai), como no Photoshop. O cabeçalho do ajuste tem os ícones de pintar máscara, máscara = seleção, inverter, camada toda, salvar preset e mesclar nos pixels |
-| 🔖 | **Presets de ajuste** | Salve os ajustes de uma camada e aplique em qualquer outra textura (Imagem → Presets de ajuste); exporte/importe como `.tfpreset` |
-| ⬚ | **Seleção** (`M`) | Retângulo, elipse, laço à mão livre e laço poligonal na barra de cima (`L` alterna os laços). Vira máscara de ajuste ou de camada, nova camada (`Ctrl+J`), recorte para nova camada (`Ctrl+Shift+J`) ou **corta a tela** na seleção |
-| ✋ | **Mover a seleção** | Com a ferramenta Mover, arraste de dentro da seleção para mover só aqueles pixels |
-| 🌈 | **Degradê** (`D`) | Arraste como no Photoshop: linear ou radial, da cor primária à secundária ou até transparente. Respeita a seleção |
-| 🔷 | **Formas** (`U`) | Retângulo (com cantos arredondados) e elipse; preenchimento por cor ou degradê e borda, juntos ou separados. A forma **continua editável**: com a camada da forma ativa, a barra de cima muda as cores, a borda e os cantos; redimensionar redesenha sem perder nitidez |
-| 🔒 | **Travar transparência** | Pincel, balde e degradê mudam só a cor: ótimo para colorir ícones importados. Ação rápida **Colorir** faz isso com a cor primária |
-| 📐 | **Transformar** (`Ctrl+T`) | Alças nos cantos e lados: `Shift` mantém a proporção, `Ctrl`/`Alt` escala do centro; arraste perto da caixa, por fora, para girar (`Shift` = 15°). Também por valores (L, A, %, ângulo). **Bolinha** acima da caixa para girar. **Duplo clique** numa imagem (com Mover) abre o Transformar; duplo clique dentro da caixa aplica. Clicar na imagem de outra camada troca para ela. **Esticar** ou **Recortar**: no modo recortar, mudar o tamanho corta ou aumenta a área sem deformar a imagem |
-| 🧲 | **Modo snap** | Ao mover e ao redimensionar (também no Transformar), as imagens grudam nas bordas umas das outras e da tela; uma **linha laranja** mostra o encaixe |
-| #️⃣ | **Grade** (`Ctrl+'`) | Grade de referência em colunas × linhas ou em quadrados de N px; com "Encaixar na grade", mover e redimensionar grudam nas linhas |
-| 🚧 | **Sem sobreposição** | As imagens não atravessam umas às outras ao arrastar; um **cadeado vermelho** mostra onde travou |
-| 🔲 | **Organizar como atlas** | Compacto (MaxRects), **faixas horizontais** (trim sheet), **faixas verticais** ou **grade**. Pode preencher a faixa repetindo a textura (reduzida para caber N vezes) ou esticando, e usar só as camadas selecionadas |
-| 🔂 | **Repetir / clonar** | Repete a camada **no tamanho em que ela está na tela** ao lado, embaixo ou nos dois sentidos, até encher a tela ou N vezes (a camada cresce com as cópias) |
-| 📏 | **Redimensionar, girar e espelhar** | Imagem inteira ou camadas selecionadas |
-| ♾️ | **Criador de seamless** | Torna a camada (ou só a área selecionada) repetível na horizontal, na vertical ou nos dois sentidos, com prévia repetida. Bom para trim sheets: selecione uma faixa de cada vez |
-| 🔁 | **Prévia repetida** | Mostra o documento em 3×3 no canvas para conferir as emendas (`Shift+T`). Também há uma **prévia da textura final** no canto, e um botão para esconder o que fica fora da tela |
-| 🪟 | **Layout ajustável** | Janela sem barra do Windows (botões no tema do app). O painel de camadas fica à direita, à esquerda ou flutuante: arraste pela alça ⠿ e solte numa borda para encaixar. Divisória ajustável entre a lista e as propriedades |
-| ❔ | **Dicas sob demanda** | Os botões **?** mostram as instruções só quando você precisa |
-| 🎚️ | **Sliders finos** | Segure `Shift` ao arrastar para ajuste fino, como no Blender |
-| 🏁 | **Fundo da transparência** | Quadriculado escuro, quadriculado claro, preto ou branco; zoom pixelado ou suave |
-| 🎚️ | **Ajustes de imagem** | Brilho, contraste, exposição, matiz, saturação, gama, níveis e inverter, com prévia ao vivo, numa janela que dá para mover sem travar o zoom. Na camada ativa, em todas as camadas ou só dentro da seleção |
-| 🎨 | **Seletor de cor** | Quadrado de saturação/brilho, matiz, alpha, código **hex** (com copiar), RGBA, cores recentes e paleta |
-| 🪄 | **Remover fundo por cor** | Ícone branco em fundo preto vira branco com transparência, mantendo as bordas suaves. Tem regulagem, **Suavizar bordas** + **Rigidez** (borda lisa e firme, sem serrilhado) e um modo **não destrutivo** que gera uma máscara |
-| 🧪 | **Canais** | Extrai R, G, B, A ou luminância para uma camada (ex.: usar só o alpha). **Empacotar canais** (Arquivo, Canais ou ações rápidas): cada canal R, G, B, A recebe uma camada, um arquivo do computador ou um valor fixo, com prévia por canal e modelos prontos (ORM, Mask map do Unity HDRP, Metallic+Smoothness do URP). Gera uma camada ou uma textura nova |
-| 🖌️ | **Pintura** | Pincel e borracha com tamanho, dureza e fluxo; balde de tinta com tolerância; conta-gotas |
-| 🎨 | **Preencher com cor sólida** | Na camada ou só na seleção |
-| 📋 | **Copiar e colar** | `Ctrl+C`, `Ctrl+X`, `Ctrl+V`, inclusive imagens copiadas de outros programas |
-| 💾 | **Projetos `.texf`** | Guardam camadas, posições, opacidade, máscaras e ajustes |
-| 📂 | **Abre** | PNG, JPG, TGA, BMP, TIFF, WebP, DDS, GIF, ICO, HDR, EXR, QOI e **PSD** (com camadas) |
-| 📤 | **Exporta** | PNG, JPG (com qualidade), TGA, BMP, TIFF, WebP; o documento inteiro, a camada ativa ou **só a seleção** (Arquivo → Exportar seleção, `Ctrl+Alt+E`) |
-| ↩️ | **Desfazer / refazer** | `Ctrl+Z` / `Ctrl+Y` |
+| 🗂️ | **Tabs** | Several documents open at once (`Ctrl+Tab` switches, `Ctrl+W` closes) |
+| 🧱 | **Layers** | Visibility, opacity (type or drag the % right on the layer row), lock, reorder, duplicate, merge, rename (double-click). Select several with `Shift+click` or by dragging a rectangle on empty space. An arrow folds a layer's adjustments |
+| 🌗 | **Blend modes** | Normal, Multiply, Screen, Overlay, Soft light, Add, Subtract, Darken, Lighten and Difference: click the small name next to the lock |
+| 🖱️ | **Right-click menu** | On the canvas or the layer list: transform, duplicate, delete, flip, rotate 90°, blend mode, lock transparency, merge, layer via copy, export |
+| 🎭 | **Layer masks** | Hide parts of a layer without erasing pixels. Thumbnail in the list, red outline on the canvas; paint with the brush (reveal) and the eraser (hide) |
+| 🎛️ | **Non-destructive adjustments** | Several adjustments per layer, each with its own mask: e.g. in a vegetation atlas, one tint per tree. While an adjustment is open, every selection is **added to its mask** (`Alt` subtracts), like in Photoshop. The adjustment header has icons to paint the mask, use the selection as mask, invert, apply to the whole layer, save a preset and apply to pixels |
+| 🔖 | **Adjustment presets** | Save a layer's adjustments and apply them to any other texture (Image → Adjustment presets); export/import them as `.tfpreset` |
+| ⬚ | **Selection** (`M`) | Rectangle, ellipse, freehand lasso and polygonal lasso in the top bar (`L` switches between the lassos). The outline is animated ("marching ants"). Turn it into an adjustment or layer mask, a new layer (`Ctrl+J`), cut it to a new layer (`Ctrl+Shift+J`) or **crop the image** to it (the **Crop** button in the top bar, `Ctrl+Shift+X`) |
+| ✋ | **Move the selection** | With the Move tool, drag from inside the selection to move just those pixels |
+| 🌈 | **Gradient** (`D`) | Drag like in Photoshop: linear or radial, from the primary to the secondary color or to transparent. Respects the selection |
+| 🔷 | **Shapes** (`U`) | Rectangle (with rounded corners) and ellipse; fill with a color or a gradient (any **angle**, or radial), and a stroke, together or separately. Shapes **stay editable**, even after being rotated: with the shape layer active, the top bar changes its colors, gradient, stroke and corners; resizing redraws it without losing sharpness |
+| 🔤 | **Text** (`Y`) | Click to write, click a text to edit it. Any installed font, size, bold, italic, color, alignment, line and letter spacing; the words are edited in Properties. Text stays editable after moving, resizing and rotating. **PSD text layers come in editable**, with their font when it is installed (PSD files do not carry fonts: a missing one is shown with a warning and drawn with a default font) |
+| 🔒 | **Lock transparency** | Brush, bucket and gradient change only the color: great for recoloring imported icons. The **Colorize** quick action does it with the primary color |
+| 📐 | **Transform** (`Ctrl+T`) | Corner and side handles: `Shift` keeps the aspect ratio, `Ctrl`/`Alt` scales from the center; drag just outside the box to rotate (`Shift` = 15°). A rotated layer **remembers its angle**: Transform opens turned the same way, and each new transform starts from the original pixels (no loss from resampling again). Also by values (W, H, %, angle). A **knob** above the box rotates. **Double-click** an image (Move tool) opens Transform; double-click inside the box applies. Clicking another layer's image switches to it. **Stretch** or **Crop**: in crop mode, resizing cuts or extends the area without distorting the image |
+| 🧲 | **Snap** | When moving and resizing (also in Transform), images stick to each other's edges and to the canvas; an **orange line** shows the snap |
+| #️⃣ | **Grid** (`Ctrl+'`) | Reference grid in columns × rows or in N px squares; with "Snap to grid", moving and resizing stick to the lines |
+| 🚧 | **No overlap** | Images don't pass through each other when dragged; a **red lock** shows where it stopped |
+| 🔲 | **Arrange as atlas** | Compact (MaxRects), **horizontal strips** (trim sheet), **vertical strips** or **grid**. It can fill a strip by repeating the texture (shrunk to fit N times) or by stretching, and use only the selected layers |
+| 🔂 | **Repeat / clone** | Repeats the layer **at the size shown on screen** to the side, below or both ways, until it fills the canvas or N times (the layer grows with the copies) |
+| 📏 | **Resize, rotate and flip** | The whole image or the selected layers |
+| ♾️ | **Seamless maker** | Makes the layer (or just the selected area) tile horizontally, vertically or both, with a tiled preview. Good for trim sheets: select one strip at a time |
+| 🔁 | **Tiled preview** | Shows the document 3×3 on the canvas to check the seams (`Shift+T`). There is also a **final texture preview** in a corner, and a button to hide what lies outside the canvas |
+| 🪟 | **Flexible layout** | Borderless window (buttons in the app's theme). The layers panel docks right, left or floats: drag it by the ⠿ grip and drop it on an edge to dock. Adjustable divider between the list and the properties |
+| ❔ | **Help on demand** | The **?** buttons show instructions only when you need them |
+| 🎚️ | **Fine sliders** | Hold `Shift` while dragging for fine control, like in Blender |
+| 🏁 | **Transparency background** | Dark checkerboard, light checkerboard, black or white (in the status bar); pixelated or smooth zoom |
+| 🎚️ | **Image adjustments** | Brightness, contrast, exposure, hue, saturation, gamma, levels and invert, with live preview, in a window you can move without blocking zoom. On the active layer, on all layers or only inside the selection |
+| 🎨 | **Color picker** | Saturation/value square, hue, alpha, **hex** code (with copy), RGBA, recent colors and a palette |
+| 🪄 | **Remove background by color** | A white icon on a black background becomes white with transparency, keeping soft edges. Has controls, **Smooth edges** + **Hardness** (smooth but firm edges, no jaggies) and a **non-destructive** mode that creates a mask |
+| 🧪 | **Channels** | Extract R, G, B, A or luminance to a layer (e.g. use only the alpha). **Pack channels** (File, Channels or quick actions): each R, G, B, A channel gets a layer, a file from your computer or a constant value, with a preview per channel and ready-made layouts (ORM, Unity HDRP mask map, URP Metallic+Smoothness). Creates a layer or a new texture |
+| 🖌️ | **Painting** | Brush and eraser with size, hardness and flow; paint bucket with tolerance; eyedropper |
+| 🎨 | **Fill with a solid color** | On the layer or only in the selection |
+| 📋 | **Copy and paste** | `Ctrl+C`, `Ctrl+X`, `Ctrl+V`, including images copied from other programs |
+| 💾 | **`.texf` projects** | Keep layers, positions, opacity, blend modes, masks, adjustments, editable shapes and text, and the angle of rotated layers |
+| 📂 | **Opens** | PNG, JPG, TGA, BMP, TIFF, WebP, DDS, GIF, ICO, HDR, EXR, QOI and **PSD** (with layers) |
+| 📤 | **Exports** | PNG, JPG (with quality), TGA, BMP, TIFF, WebP; the whole document, the active layer or **just the selection** (File → Export selection, `Ctrl+Alt+E`) |
+| ↩️ | **Undo / redo** | `Ctrl+Z` / `Ctrl+Y` |
 
-Para importar imagens como camadas, basta arrastá-las para a janela. Depois, **Organizar atlas** distribui tudo.
+To import images as layers, just drag them onto the window. Then **Arrange atlas** lays everything out.
 
-## Atalhos
+## Shortcuts
 
-| Tecla | Ação | Tecla | Ação |
+| Key | Action | Key | Action |
 |---|---|---|---|
-| `V` | Mover | `Ctrl+N` | Novo documento |
-| `T` / `Ctrl+T` | Transformar | `Enter` / `Esc` | Aplicar / cancelar transformação |
-| `L` | Laço (alterna livre / poligonal) | `Backspace` | Desfaz o último ponto do laço |
-| `D` | Degradê | `U` | Formas |
-| `M` | Seleção retangular | `Ctrl+O` | Abrir |
-| `B` | Pincel | `Ctrl+Shift+I` | Importar como camadas |
-| `E` | Borracha | `Ctrl+S` / `Ctrl+Shift+S` | Salvar / Salvar como |
-| `G` | Balde de tinta | `Ctrl+E` / `Ctrl+Shift+E` | Exportar imagem / camada |
-| `I` | Conta-gotas | `Ctrl+A` / `Ctrl+D` / `Ctrl+I` | Selecionar tudo / desmarcar / inverter |
-| `H` ou `Espaço` | Navegar | `Ctrl+J` / `Ctrl+Shift+J` | Duplicar (ou camada da seleção) / recortar para nova camada |
-| `[` / `]` | Tamanho do pincel | `Ctrl+0` / `Ctrl+1` | Enquadrar / 100% |
-| `X` | Trocar cores | `Del` | Apagar conteúdo |
-| `Shift+T` | Prévia repetida | `Shift` ao mover | Travar eixo |
-| `Ctrl+'` | Mostrar / esconder a grade | `Shift` / `Alt` ao selecionar | Somar / subtrair da seleção ou da máscara |
+| `V` | Move | `Ctrl+N` | New document |
+| `T` / `Ctrl+T` | Transform | `Enter` / `Esc` | Apply / cancel transform |
+| `L` | Lasso (switches freehand / polygonal) | `Backspace` | Removes the last lasso point |
+| `D` | Gradient | `U` / `Y` | Shapes / Text |
+| `M` | Selection | `Ctrl+O` | Open |
+| `B` | Brush | `Ctrl+Shift+I` | Import as layers |
+| `E` | Eraser | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save as |
+| `G` | Paint bucket | `Ctrl+E` / `Ctrl+Shift+E` | Export image / layer |
+| `I` | Eyedropper | `Ctrl+A` / `Ctrl+D` / `Ctrl+I` | Select all / deselect / invert |
+| `H` or `Space` | Hand | `Ctrl+J` / `Ctrl+Shift+J` | Duplicate (or layer via copy) / layer via cut |
+| `[` / `]` | Brush size | `Ctrl+0` / `Ctrl+1` | Fit / 100% |
+| `X` | Swap colors | `Del` | Clear content |
+| `Shift+T` | Tiled preview | `Shift` while moving | Lock axis |
+| `Ctrl+'` | Show / hide the grid | `Shift` / `Alt` while selecting | Add to / subtract from the selection or mask |
+| `Ctrl+Shift+X` | Crop the image to the selection | | |
 
-Roda do mouse dá zoom e o botão do meio arrasta a tela. Se a janela for estreita, a roda em cima da barra de opções a rola para o lado.
+The mouse wheel zooms and the middle button pans. If the window is narrow, the wheel over the options bar scrolls it sideways.
 
-## Formato `.texf`
+## The `.texf` format
 
-Um `.texf` é um ZIP comum, fácil de inspecionar e de ler em outras ferramentas:
+A `.texf` is a plain ZIP, easy to inspect and to read from other tools:
 
 ```
-manifest.json      tamanho do documento e lista de camadas (nome, posição, opacidade, …)
-layers/<n>.png     pixels de cada camada
-masks/<n>.png      máscaras, quando existirem
-adjustments/<n>_<m>.png  máscaras dos ajustes não destrutivos
-thumbnail.png      miniatura do documento
+manifest.json      document size and the list of layers (name, position, opacity, …)
+layers/<n>.png     pixels of each layer
+masks/<n>.png      masks, when there are any
+adjustments/<n>_<m>.png  masks of the non-destructive adjustments
+frames/<n>.png     original pixels of rotated layers, to transform them again without loss
+thumbnail.png      document thumbnail
 ```
 
-## Compilar
+## Building
 
-Requer [Rust](https://rustup.rs) 1.88 ou mais novo.
+Requires [Rust](https://rustup.rs) 1.88 or newer.
 
 ```sh
 git clone https://github.com/Johnny360/TexFlow
@@ -99,32 +105,35 @@ cd TexFlow
 cargo run --release
 ```
 
-O executável fica em `target/release/texflow(.exe)`. Também dá para abrir arquivos direto: `texflow textura.png projeto.texf`.
+The executable ends up in `target/release/texflow(.exe)`. You can also open files directly: `texflow texture.png project.texf`.
 
 ```sh
-cargo test   # testes das operações de imagem
+cargo test   # tests of the image operations
 ```
 
-## Arquitetura
+## Architecture
 
 ```
 src/
-  main.rs        janela (eframe)
-  app.rs         estado, menus, atalhos, arquivos
-  canvas.rs      desenho na GPU (uma textura por camada) e ferramentas
-  panels.rs      abas, barra de ferramentas, camadas, status
-  dialogs.rs     novo documento, ajustes, remover fundo, seamless, canais, atlas
-  doc.rs         documento, camadas, seleção, desfazer/refazer, composição
-  io.rs          abrir/salvar/exportar, PSD e .texf
-  theme.rs       visual
-  widgets.rs     slider com ajuste fino (Shift) e botão de ajuda "?"
-  ops/           operações de imagem sem UI (testáveis): adjust, alpha, atlas, channels, paint, seamless, transform
+  main.rs        window (eframe)
+  app.rs         state, menus, shortcuts, files
+  canvas.rs      GPU drawing (one texture per layer) and tools
+  panels.rs      tabs, toolbar, layers, status bar
+  dialogs.rs     new document, adjustments, remove background, seamless, channels, atlas
+  doc.rs         document, layers, selection, undo/redo, compositing
+  i18n.rs        interface language (English / Portuguese) and the tr! macro
+  io.rs          open/save/export, PSD and .texf
+  psd_text.rs    reads the text of PSD type layers
+  text.rs        text layers: system fonts and drawing
+  theme.rs       look
+  widgets.rs     sliders with fine control (Shift), color picker, "?" help button
+  ops/           image operations without UI (testable): adjust, alpha, atlas, channels, paint, seamless, transform
 ```
 
-Bibliotecas principais: [egui/eframe](https://github.com/emilk/egui) (interface), [image](https://github.com/image-rs/image) (formatos), [psd](https://github.com/chinedufn/psd), [rayon](https://github.com/rayon-rs/rayon), [zip](https://github.com/zip-rs/zip2), [rfd](https://github.com/PolyMeilex/rfd) e [egui-phosphor](https://github.com/amPerl/egui-phosphor) (ícones).
+Main libraries: [egui/eframe](https://github.com/emilk/egui) (interface), [image](https://github.com/image-rs/image) (formats), [psd](https://github.com/chinedufn/psd), [rayon](https://github.com/rayon-rs/rayon), [zip](https://github.com/zip-rs/zip2), [rfd](https://github.com/PolyMeilex/rfd), [sys-locale](https://github.com/1Password/sys-locale), [fontdb](https://github.com/RazrFalcon/fontdb), [ab_glyph](https://github.com/alexheretic/ab-glyph) and [egui-phosphor](https://github.com/amPerl/egui-phosphor) (icons).
 
-Contribuições são bem-vindas: abra uma issue ou um pull request.
+Contributions are welcome: open an issue or a pull request. UI texts are written in both languages where they are used, e.g. `tr!("Open", "Abrir")`.
 
-## Licença
+## License
 
-Licenciado sob a sua escolha de [MIT](LICENSE-MIT) ou [Apache 2.0](LICENSE-APACHE).
+Licensed under your choice of [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE).

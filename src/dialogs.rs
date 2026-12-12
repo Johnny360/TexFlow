@@ -118,23 +118,25 @@ pub struct PackState {
 
 /// Common channel layouts: (name, tip, [(hint, words to look for in layer names, invert, default value)]).
 type PackLayout = (&'static str, &'static str, [(&'static str, &'static [&'static str], bool, u8); 4]);
-const PACK_LAYOUTS: [PackLayout; 3] = [
-    (
-        "ORM (Unreal, glTF, Godot)",
-        "R = Ambient Occlusion · G = Roughness · B = Metallic",
-        [("AO", &["ao", "occlusion", "oclus"], false, 255), ("Roughness", &["rough", "rugos"], false, 128), ("Metallic", &["metal"], false, 0), ("", &[], false, 255)],
-    ),
-    (
-        "Mask map (Unity HDRP)",
-        "R = Metallic · G = AO · B = Detail mask · A = Smoothness (roughness invertido)",
-        [("Metallic", &["metal"], false, 0), ("AO", &["ao", "occlusion", "oclus"], false, 255), ("Detail mask", &["detail", "detalhe"], false, 255), ("Smoothness", &["smooth", "rough", "rugos"], true, 128)],
-    ),
-    (
-        "Metallic + Smoothness (Unity URP)",
-        "R = Metallic · A = Smoothness (roughness invertido)",
-        [("Metallic", &["metal"], false, 0), ("", &[], false, 0), ("", &[], false, 0), ("Smoothness", &["smooth", "rough", "rugos"], true, 128)],
-    ),
-];
+fn pack_layouts() -> [PackLayout; 3] {
+    [
+        (
+            "ORM (Unreal, glTF, Godot)",
+            "R = Ambient Occlusion · G = Roughness · B = Metallic",
+            [("AO", &["ao", "occlusion", "oclus"], false, 255), ("Roughness", &["rough", "rugos"], false, 128), ("Metallic", &["metal"], false, 0), ("", &[], false, 255)],
+        ),
+        (
+            "Mask map (Unity HDRP)",
+            tr!("R = Metallic · G = AO · B = Detail mask · A = Smoothness (inverted roughness)", "R = Metallic · G = AO · B = Detail mask · A = Smoothness (roughness invertido)"),
+            [("Metallic", &["metal"], false, 0), ("AO", &["ao", "occlusion", "oclus"], false, 255), ("Detail mask", &["detail", "detalhe"], false, 255), ("Smoothness", &["smooth", "rough", "rugos"], true, 128)],
+        ),
+        (
+            "Metallic + Smoothness (Unity URP)",
+            tr!("R = Metallic · A = Smoothness (inverted roughness)", "R = Metallic · A = Smoothness (roughness invertido)"),
+            [("Metallic", &["metal"], false, 0), ("", &[], false, 0), ("", &[], false, 0), ("Smoothness", &["smooth", "rough", "rugos"], true, 128)],
+        ),
+    ]
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AtlasMode {
@@ -152,18 +154,18 @@ impl AtlasMode {
     const ALL: [AtlasMode; 4] = [AtlasMode::Compact, AtlasMode::Rows, AtlasMode::Columns, AtlasMode::Grid];
     fn label(self) -> &'static str {
         match self {
-            AtlasMode::Compact => "Compacto",
-            AtlasMode::Rows => "Faixas horizontais",
-            AtlasMode::Columns => "Faixas verticais",
-            AtlasMode::Grid => "Grade",
+            AtlasMode::Compact => tr!("Compact", "Compacto"),
+            AtlasMode::Rows => tr!("Horizontal strips", "Faixas horizontais"),
+            AtlasMode::Columns => tr!("Vertical strips", "Faixas verticais"),
+            AtlasMode::Grid => tr!("Grid", "Grade"),
         }
     }
     fn hint(self) -> &'static str {
         match self {
-            AtlasMode::Compact => "Encaixa tudo no menor espaço possível.",
-            AtlasMode::Rows => "Uma textura embaixo da outra, cada uma ocupando a largura toda (trim sheet que repete na horizontal no Blender).",
-            AtlasMode::Columns => "Uma textura ao lado da outra, cada uma ocupando a altura toda (repete na vertical).",
-            AtlasMode::Grid => "Células do mesmo tamanho, em linhas e colunas.",
+            AtlasMode::Compact => tr!("Packs everything into the smallest possible space.", "Encaixa tudo no menor espaço possível."),
+            AtlasMode::Rows => tr!("One texture below the other, each spanning the full width (a trim sheet that repeats horizontally in Blender).", "Uma textura embaixo da outra, cada uma ocupando a largura toda (trim sheet que repete na horizontal no Blender)."),
+            AtlasMode::Columns => tr!("One texture next to the other, each spanning the full height (repeats vertically).", "Uma textura ao lado da outra, cada uma ocupando a altura toda (repete na vertical)."),
+            AtlasMode::Grid => tr!("Same-size cells, in rows and columns.", "Células do mesmo tamanho, em linhas e colunas."),
         }
     }
     fn icon(self) -> &'static str {
@@ -224,7 +226,7 @@ pub enum Dialog {
 
 impl Dialog {
     pub fn new_document() -> Self {
-        Dialog::NewDoc { name: "Sem título".into(), width: 1024, height: 1024, bg: Background::Transparent }
+        Dialog::NewDoc { name: tr!("Untitled", "Sem título").into(), width: 1024, height: 1024, bg: Background::Transparent }
     }
     pub fn atlas(doc: &Document) -> Self {
         Dialog::Atlas(AtlasState { keep_size: true, mode: AtlasMode::Compact, fill: Fill::None, repeats: 0, cols: 0, only_selected: doc.selected_indices().len() > 1 })
@@ -252,7 +254,7 @@ impl Dialog {
             preview_key: 0,
         };
         let layers: Vec<(u64, String)> = doc.map(|d| d.layers.iter().map(|l| (l.id, l.name.clone())).collect()).unwrap_or_default();
-        apply_layout(&mut st, &PACK_LAYOUTS[0], &layers);
+        apply_layout(&mut st, &pack_layouts()[0], &layers);
         Dialog::Pack(Box::new(st))
     }
 
@@ -282,14 +284,14 @@ fn apply_layout(st: &mut PackState, layout: &PackLayout, layers: &[(u64, String)
 
 pub fn open_adjust(app: &mut TexFlowApp) -> Option<Dialog> {
     app.settle();
-    let orig = Originals::capture(app, "Ajustes de imagem")?;
+    let orig = Originals::capture(app, tr!("Image adjustments", "Ajustes de imagem"))?;
     let use_selection = app.tabs[orig.tab].doc.selection.is_some();
     Some(Dialog::Adjust(Box::new(AdjustState { orig, params: Adjustments::default(), all_layers: false, use_selection, non_destructive: true, applied: None })))
 }
 
 pub fn open_color_to_alpha(app: &mut TexFlowApp) -> Option<Dialog> {
     app.settle();
-    let orig = Originals::capture(app, "Remover fundo")?;
+    let orig = Originals::capture(app, tr!("Remove background", "Remover fundo"))?;
     let doc = &app.tabs[orig.tab].doc;
     let use_selection = doc.selection.is_some();
     let color_u8 = doc.active_layer().map(detect_background).unwrap_or([0, 0, 0]);
@@ -380,7 +382,7 @@ fn buttons(ui: &mut egui::Ui, ok: &str) -> Outcome {
         if ui.add(primary).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             out = Outcome::Ok;
         }
-        if ui.add(egui::Button::new("Cancelar").min_size(vec2(86.0, 30.0))).clicked() {
+        if ui.add(egui::Button::new(tr!("Cancel", "Cancelar")).min_size(vec2(86.0, 30.0))).clicked() {
             out = Outcome::Cancel;
         }
     });
@@ -405,7 +407,7 @@ pub fn slider_row(ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::
         if *v != reset {
             let col = if resp.hovered() { theme::TEXT } else { theme::TEXT_DIM };
             ui.painter().text(r.center(), Align2::CENTER_CENTER, icon::ARROW_COUNTER_CLOCKWISE, egui::FontId::proportional(12.0), col);
-            if resp.on_hover_text("Restaurar").clicked() {
+            if resp.on_hover_text(tr!("Reset", "Restaurar")).clicked() {
                 *v = reset;
                 changed = true;
             }
@@ -418,18 +420,18 @@ pub fn slider_row(ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::
 pub fn adjustment_sliders(ui: &mut egui::Ui, _id: impl std::hash::Hash + std::fmt::Debug, p: &mut Adjustments) -> bool {
     let mut c = false;
     ui.spacing_mut().item_spacing.y = 4.0;
-    c |= slider_row(ui, "Brilho", &mut p.brightness, -1.0..=1.0, 0.0, "");
-    c |= slider_row(ui, "Contraste", &mut p.contrast, -1.0..=1.0, 0.0, "");
-    c |= slider_row(ui, "Exposição", &mut p.exposure, -4.0..=4.0, 0.0, "");
-    c |= slider_row(ui, "Matiz", &mut p.hue, -180.0..=180.0, 0.0, "°");
-    c |= slider_row(ui, "Saturação", &mut p.saturation, -1.0..=1.0, 0.0, "");
-    c |= slider_row(ui, "Gama", &mut p.gamma, 0.1..=4.0, 1.0, "");
-    c |= slider_row(ui, "Níveis: preto", &mut p.levels_in.0, 0.0..=1.0, 0.0, "");
-    c |= slider_row(ui, "Níveis: branco", &mut p.levels_in.1, 0.0..=1.0, 1.0, "");
+    c |= slider_row(ui, tr!("Brightness", "Brilho"), &mut p.brightness, -1.0..=1.0, 0.0, "");
+    c |= slider_row(ui, tr!("Contrast", "Contraste"), &mut p.contrast, -1.0..=1.0, 0.0, "");
+    c |= slider_row(ui, tr!("Exposure", "Exposição"), &mut p.exposure, -4.0..=4.0, 0.0, "");
+    c |= slider_row(ui, tr!("Hue", "Matiz"), &mut p.hue, -180.0..=180.0, 0.0, "°");
+    c |= slider_row(ui, tr!("Saturation", "Saturação"), &mut p.saturation, -1.0..=1.0, 0.0, "");
+    c |= slider_row(ui, tr!("Gamma", "Gama"), &mut p.gamma, 0.1..=4.0, 1.0, "");
+    c |= slider_row(ui, tr!("Levels: black", "Níveis: preto"), &mut p.levels_in.0, 0.0..=1.0, 0.0, "");
+    c |= slider_row(ui, tr!("Levels: white", "Níveis: branco"), &mut p.levels_in.1, 0.0..=1.0, 1.0, "");
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(vec2(92.0, ui.spacing().interact_size.y), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.set_min_width(92.0);
-            ui.label("Inverter");
+            ui.label(tr!("Invert", "Inverter"));
         });
         c |= ui.checkbox(&mut p.invert, "").changed();
     });
@@ -445,19 +447,19 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
     let keep = match &mut dialog {
         Dialog::NewDoc { name, width, height, bg } => {
             let mut out = Outcome::Open;
-            let closed = center_modal(ctx, "new-doc", "Novo documento", icon::FILE_PLUS, |ui| {
+            let closed = center_modal(ctx, "new-doc", tr!("New document", "Novo documento"), icon::FILE_PLUS, |ui| {
                 egui::Grid::new("nd").num_columns(2).spacing(vec2(12.0, 8.0)).show(ui, |ui| {
-                    ui.label("Nome");
+                    ui.label(tr!("Name", "Nome"));
                     ui.text_edit_singleline(name);
                     ui.end_row();
-                    ui.label("Tamanho");
+                    ui.label(tr!("Size", "Tamanho"));
                     ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(width).range(1..=16384).suffix(" px"));
+                        widgets::num(ui, egui::DragValue::new(width).range(1..=16384).suffix(" px"), "16384 px");
                         ui.label("×");
-                        ui.add(egui::DragValue::new(height).range(1..=16384).suffix(" px"));
+                        widgets::num(ui, egui::DragValue::new(height).range(1..=16384).suffix(" px"), "16384 px");
                     });
                     ui.end_row();
-                    ui.label("Predefinições");
+                    ui.label(tr!("Presets", "Predefinições"));
                     ui.horizontal_wrapped(|ui| {
                         for s in [256, 512, 1024, 2048, 4096] {
                             if ui.selectable_label(*width == s && *height == s, format!("{s}")).clicked() {
@@ -467,16 +469,16 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
                         }
                     });
                     ui.end_row();
-                    ui.label("Fundo");
+                    ui.label(tr!("Background", "Fundo"));
                     ui.horizontal(|ui| {
-                        ui.selectable_value(bg, Background::Transparent, "Transparente");
-                        ui.selectable_value(bg, Background::White, "Branco");
-                        ui.selectable_value(bg, Background::Black, "Preto");
-                        ui.selectable_value(bg, Background::Primary, "Cor primária");
+                        ui.selectable_value(bg, Background::Transparent, tr!("Transparent", "Transparente"));
+                        ui.selectable_value(bg, Background::White, tr!("White", "Branco"));
+                        ui.selectable_value(bg, Background::Black, tr!("Black", "Preto"));
+                        ui.selectable_value(bg, Background::Primary, tr!("Primary color", "Cor primária"));
                     });
                     ui.end_row();
                 });
-                out = buttons(ui, "Criar");
+                out = buttons(ui, tr!("Create", "Criar"));
             });
             if out == Outcome::Ok {
                 let color = match bg {
@@ -485,7 +487,7 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
                     Background::Black => [0, 0, 0, 255],
                     Background::Primary => app.ed.settings.primary,
                 };
-                let doc = Document::with_layer(name.clone(), Layer::filled("Fundo", *width, *height, color));
+                let doc = Document::with_layer(name.clone(), Layer::filled(tr!("Background", "Fundo"), *width, *height, color));
                 app.add_tab(doc);
             }
             out == Outcome::Open && !closed
@@ -494,29 +496,29 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
         Dialog::Adjust(s) => {
             let mut out = Outcome::Open;
             let has_sel = app.tabs.get(s.orig.tab).is_some_and(|t| t.doc.selection.is_some());
-            let closed = side_window(ctx, "adjust", "Ajustes de imagem", icon::SLIDERS_HORIZONTAL, |ui| {
+            let closed = side_window(ctx, "adjust", tr!("Image adjustments", "Ajustes de imagem"), icon::SLIDERS_HORIZONTAL, |ui| {
                 adjustment_sliders(ui, "dialog", &mut s.params);
 
                 ui.add_space(10.0);
                 theme::card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.vertical_centered(|ui| {
-                        theme::section(ui, "Aplicar em");
+                        theme::section(ui, tr!("Apply to", "Aplicar em"));
                         ui.add_space(2.0);
                         // Two halves of one segmented control.
                         ui.columns(2, |c| {
                             let w = c[0].available_width();
-                            c[0].add_sized([w, 28.0], egui::Button::selectable(!s.all_layers, "Camada ativa")).clicked().then(|| s.all_layers = false);
-                            c[1].add_sized([w, 28.0], egui::Button::selectable(s.all_layers, "Todas as camadas")).clicked().then(|| s.all_layers = true);
+                            c[0].add_sized([w, 28.0], egui::Button::selectable(!s.all_layers, tr!("Active layer", "Camada ativa"))).clicked().then(|| s.all_layers = false);
+                            c[1].add_sized([w, 28.0], egui::Button::selectable(s.all_layers, tr!("All layers", "Todas as camadas"))).clicked().then(|| s.all_layers = true);
                         });
                         ui.add_space(2.0);
-                        ui.add_enabled(has_sel, egui::Checkbox::new(&mut s.use_selection, "Somente dentro da seleção"))
-                            .on_disabled_hover_text("Crie uma seleção (M) para ajustar só uma parte");
-                        ui.checkbox(&mut s.non_destructive, "Como ajuste editável (não destrutivo)")
-                            .on_hover_text("Fica na lista de camadas com a sua própria máscara: dá para mudar os valores, pintar onde ele age ou removê-lo depois");
+                        ui.add_enabled(has_sel, egui::Checkbox::new(&mut s.use_selection, tr!("Only inside the selection", "Somente dentro da seleção")))
+                            .on_disabled_hover_text(tr!("Make a selection (M) to adjust only part of the image", "Crie uma seleção (M) para ajustar só uma parte"));
+                        ui.checkbox(&mut s.non_destructive, tr!("As an editable adjustment (non-destructive)", "Como ajuste editável (não destrutivo)"))
+                            .on_hover_text(tr!("Stays in the layer list with its own mask: you can change the values, paint where it applies or remove it later", "Fica na lista de camadas com a sua própria máscara: dá para mudar os valores, pintar onde ele age ou removê-lo depois"));
                     });
                 });
-                out = buttons(ui, "Aplicar");
+                out = buttons(ui, tr!("Apply", "Aplicar"));
             });
             let doc = &mut app.tabs[s.orig.tab].doc;
             let state = (s.params, s.all_layers, s.use_selection && has_sel);
@@ -547,7 +549,7 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
                             let w = layer_weight(&sel, l.x, l.y);
                             GrayImage::from_fn(l.width(), l.height(), |x, y| image::Luma([(w(x, y) * 255.0).round() as u8]))
                         });
-                        let mut a = crate::doc::Adjustment::new(format!("Ajuste {}", l.adjustments.len() + 1), mask);
+                        let mut a = crate::doc::Adjustment::new(tr!("Adjustment {}", "Ajuste {}", l.adjustments.len() + 1), mask);
                         a.params = s.params;
                         if i == active {
                             created = Some(a.id);
@@ -568,41 +570,41 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
         Dialog::ColorToAlpha(s) => {
             let mut out = Outcome::Open;
             let has_sel = app.tabs.get(s.orig.tab).is_some_and(|t| t.doc.selection.is_some());
-            let closed = side_window(ctx, "c2a", "Remover fundo por cor", icon::MAGIC_WAND, |ui| {
+            let closed = side_window(ctx, "c2a", tr!("Remove background by color", "Remover fundo por cor"), icon::MAGIC_WAND, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Ícones e logos").small().color(theme::TEXT_DIM));
-                    widgets::help(ui, "Um ícone branco em fundo preto vira branco com transparência, sem destruir as bordas.\n\nTransparência / Opacidade: o quanto some e o quanto fica sólido.\nSuavizar + Rigidez: borda lisa, mas firme.\nCriar máscara: não altera os pixels (dá para ajustar depois).");
+                    ui.label(RichText::new(tr!("Icons and logos", "Ícones e logos")).small().color(theme::TEXT_DIM));
+                    widgets::help(ui, tr!("A white icon on a black background becomes white with transparency, without destroying the edges.\n\nTransparency / Opacity: how much disappears and how much stays solid.\nSmooth + Hardness: a smooth but firm edge.\nCreate mask: does not change the pixels (can be adjusted later).", "Um ícone branco em fundo preto vira branco com transparência, sem destruir as bordas.\n\nTransparência / Opacidade: o quanto some e o quanto fica sólido.\nSuavizar + Rigidez: borda lisa, mas firme.\nCriar máscara: não altera os pixels (dá para ajustar depois)."));
                 });
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(vec2(92.0, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.set_min_width(92.0);
-                        ui.label("Cor do fundo");
+                        ui.label(tr!("Background color", "Cor do fundo"));
                     });
                     let mut c = [s.color_u8[0], s.color_u8[1], s.color_u8[2], 255];
-                    if widgets::color_button(ui, &mut c, vec2(40.0, 22.0), "Cor que vira transparente") {
+                    if widgets::color_button(ui, &mut c, vec2(40.0, 22.0), tr!("Color that becomes transparent", "Cor que vira transparente")) {
                         s.color_u8 = [c[0], c[1], c[2]];
                     }
-                    for (c, name) in [([0, 0, 0], "Preto"), ([255, 255, 255], "Branco")] {
+                    for (c, name) in [([0, 0, 0], tr!("Black", "Preto")), ([255, 255, 255], tr!("White", "Branco"))] {
                         if ui.small_button(name).clicked() {
                             s.color_u8 = c;
                         }
                     }
                 });
                 let p = &mut s.params;
-                slider_row(ui, "Transparência", &mut p.transparency_threshold, 0.0..=1.0, ColorToAlpha::default().transparency_threshold, "");
-                slider_row(ui, "Opacidade", &mut p.opacity_threshold, 0.0..=1.0, ColorToAlpha::default().opacity_threshold, "");
-                slider_row(ui, "Suavizar", &mut p.smooth, 0.0..=4.0, ColorToAlpha::default().smooth, " px");
-                slider_row(ui, "Rigidez", &mut p.hardness, 0.0..=1.0, ColorToAlpha::default().hardness, "");
-                ui.checkbox(&mut p.unmix, "Limpar bordas (remove a cor do fundo delas)");
+                slider_row(ui, tr!("Transparency", "Transparência"), &mut p.transparency_threshold, 0.0..=1.0, ColorToAlpha::default().transparency_threshold, "");
+                slider_row(ui, tr!("Opacity", "Opacidade"), &mut p.opacity_threshold, 0.0..=1.0, ColorToAlpha::default().opacity_threshold, "");
+                slider_row(ui, tr!("Smooth", "Suavizar"), &mut p.smooth, 0.0..=4.0, ColorToAlpha::default().smooth, " px");
+                slider_row(ui, tr!("Hardness", "Rigidez"), &mut p.hardness, 0.0..=1.0, ColorToAlpha::default().hardness, "");
+                ui.checkbox(&mut p.unmix, tr!("Clean edges (removes the background color from them)", "Limpar bordas (remove a cor do fundo delas)"));
                 ui.add_space(8.0);
                 theme::card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    theme::section(ui, "Modo");
-                    ui.radio_value(&mut s.as_mask, false, "Alterar os pixels");
-                    ui.radio_value(&mut s.as_mask, true, "Criar máscara (não destrutivo — dá para ajustar depois)");
-                    ui.add_enabled(has_sel && !s.as_mask, egui::Checkbox::new(&mut s.use_selection, "Somente dentro da seleção"));
+                    theme::section(ui, tr!("Mode", "Modo"));
+                    ui.radio_value(&mut s.as_mask, false, tr!("Change the pixels", "Alterar os pixels"));
+                    ui.radio_value(&mut s.as_mask, true, tr!("Create mask (non-destructive — can be adjusted later)", "Criar máscara (não destrutivo — dá para ajustar depois)"));
+                    ui.add_enabled(has_sel && !s.as_mask, egui::Checkbox::new(&mut s.use_selection, tr!("Only inside the selection", "Somente dentro da seleção")));
                 });
-                out = buttons(ui, "Aplicar");
+                out = buttons(ui, tr!("Apply", "Aplicar"));
             });
             s.params.color = s.color_u8.map(|c| c as f32 / 255.0);
             let doc = &mut app.tabs[s.orig.tab].doc;
@@ -632,14 +634,14 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
 
         Dialog::SavePreset { name, only } => {
             let mut out = Outcome::Open;
-            let closed = center_modal(ctx, "save-preset", "Salvar preset de ajuste", icon::BOOKMARK_SIMPLE, |ui| {
-                ui.label(RichText::new("Fica guardado no TexFlow: use em qualquer outra textura pelo menu Imagem → Presets de ajuste.").small().color(theme::TEXT_DIM));
+            let closed = center_modal(ctx, "save-preset", tr!("Save adjustment preset", "Salvar preset de ajuste"), icon::BOOKMARK_SIMPLE, |ui| {
+                ui.label(RichText::new(tr!("Stored in TexFlow: use it on any other texture from Image → Adjustment presets.", "Fica guardado no TexFlow: use em qualquer outra textura pelo menu Imagem → Presets de ajuste.")).small().color(theme::TEXT_DIM));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label("Nome");
+                    ui.label(tr!("Name", "Nome"));
                     ui.add(egui::TextEdit::singleline(name).desired_width(240.0)).request_focus();
                 });
-                out = buttons(ui, "Salvar");
+                out = buttons(ui, tr!("Save", "Salvar"));
             });
             if out == Outcome::Ok {
                 let items: Vec<(String, Adjustments)> = app
@@ -648,12 +650,12 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
                     .map(|l| l.adjustments.iter().filter(|a| only.is_none_or(|id| id == a.id)).map(|a| (a.name.clone(), a.params)).collect())
                     .unwrap_or_default();
                 if items.is_empty() {
-                    app.error("A camada ativa não tem ajustes para salvar");
+                    app.error(tr!("The active layer has no adjustments to save", "A camada ativa não tem ajustes para salvar"));
                 } else {
                     let name = if name.trim().is_empty() { "Preset".to_owned() } else { name.trim().to_owned() };
                     app.ed.settings.presets.retain(|p| p.name != name);
                     app.ed.settings.presets.push(crate::app::AdjPreset { name: name.clone(), items });
-                    app.toast(format!("Preset \"{name}\" salvo"));
+                    app.toast(tr!("Preset \"{name}\" saved", "Preset \"{name}\" salvo";));
                 }
             }
             out == Outcome::Open && !closed
@@ -662,48 +664,48 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
         Dialog::Atlas(st) => {
             let mut out = Outcome::Open;
             let n_sel = app.tab().map_or(0, |t| t.doc.selected_indices().len());
-            let closed = center_modal(ctx, "atlas", "Organizar como atlas", icon::SQUARES_FOUR, |ui| {
+            let closed = center_modal(ctx, "atlas", tr!("Arrange as atlas", "Organizar como atlas"), icon::SQUARES_FOUR, |ui| {
                 ui.horizontal(|ui| {
                     for m in AtlasMode::ALL {
                         ui.selectable_value(&mut st.mode, m, format!("{} {}", m.icon(), m.label())).on_hover_text(m.hint());
                     }
-                    widgets::help(ui, "Compacto: encaixa tudo no menor espaço.\nFaixas horizontais: uma embaixo da outra, ocupando a largura (trim sheet que repete na horizontal no Blender).\nFaixas verticais: lado a lado, ocupando a altura.\nGrade: células do mesmo tamanho.\n\nPreencher → Repetir: clona a textura até encher a faixa. Com N repetições ela é reduzida para caber exata (continua seamless).");
+                    widgets::help(ui, tr!("Compact: packs everything into the smallest space.\nHorizontal strips: one below the other, spanning the width (a trim sheet that repeats horizontally in Blender).\nVertical strips: side by side, spanning the height.\nGrid: same-size cells.\n\nFill → Repeat: clones the texture until the strip is full. With N repeats it is scaled down to fit exactly (stays seamless).", "Compacto: encaixa tudo no menor espaço.\nFaixas horizontais: uma embaixo da outra, ocupando a largura (trim sheet que repete na horizontal no Blender).\nFaixas verticais: lado a lado, ocupando a altura.\nGrade: células do mesmo tamanho.\n\nPreencher → Repetir: clona a textura até encher a faixa. Com N repetições ela é reduzida para caber exata (continua seamless)."));
                 });
                 ui.add_space(8.0);
                 let set = &mut app.ed.settings;
                 egui::Grid::new("atlas").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
-                    ui.label("Camadas");
+                    ui.label(tr!("Layers", "Camadas"));
                     ui.horizontal(|ui| {
-                        ui.selectable_value(&mut st.only_selected, false, "Todas visíveis");
+                        ui.selectable_value(&mut st.only_selected, false, tr!("All visible", "Todas visíveis"));
                         ui.add_enabled_ui(n_sel > 1, |ui| {
-                            ui.selectable_value(&mut st.only_selected, true, format!("Só as selecionadas ({n_sel})"));
+                            ui.selectable_value(&mut st.only_selected, true, tr!("Selected only ({n_sel})", "Só as selecionadas ({n_sel})";));
                         })
                         .response
-                        .on_disabled_hover_text("Shift+clique nas camadas (ou arraste um retângulo com a ferramenta Mover) para selecionar várias");
+                        .on_disabled_hover_text(tr!("Shift+click layers (or drag a rectangle with the Move tool) to select several", "Shift+clique nas camadas (ou arraste um retângulo com a ferramenta Mover) para selecionar várias"));
                     });
                     ui.end_row();
                     if st.mode == AtlasMode::Grid {
-                        ui.label("Colunas");
+                        ui.label(tr!("Columns", "Colunas"));
                         ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(&mut st.cols).range(0..=64));
-                            ui.label(RichText::new(if st.cols == 0 { "automático" } else { "" }).small().color(theme::TEXT_DIM));
+                            widgets::num(ui, egui::DragValue::new(&mut st.cols).range(0..=64), "64");
+                            ui.label(RichText::new(if st.cols == 0 { tr!("automatic", "automático") } else { "" }).small().color(theme::TEXT_DIM));
                         });
                         ui.end_row();
                     }
                     if st.mode != AtlasMode::Compact {
-                        ui.label("Preencher");
+                        ui.label(tr!("Fill", "Preencher"));
                         ui.horizontal(|ui| {
-                            ui.selectable_value(&mut st.fill, Fill::None, "Não");
-                            ui.selectable_value(&mut st.fill, Fill::Repeat, "Repetir (clones)");
-                            ui.selectable_value(&mut st.fill, Fill::Stretch, "Esticar");
+                            ui.selectable_value(&mut st.fill, Fill::None, tr!("None", "Não"));
+                            ui.selectable_value(&mut st.fill, Fill::Repeat, tr!("Repeat (clones)", "Repetir (clones)"));
+                            ui.selectable_value(&mut st.fill, Fill::Stretch, tr!("Stretch", "Esticar"));
                         });
                         ui.end_row();
                         if st.fill == Fill::Repeat {
-                            ui.label("Repetições");
+                            ui.label(tr!("Repeats", "Repetições"));
                             ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut st.repeats).range(0..=64));
+                                widgets::num(ui, egui::DragValue::new(&mut st.repeats).range(0..=64), "64");
                                 ui.label(
-                                    RichText::new(if st.repeats == 0 { "no tamanho original (corta a última)" } else { "reduz a textura para caber exata" })
+                                    RichText::new(if st.repeats == 0 { tr!("at original size (the last one is cut)", "no tamanho original (corta a última)") } else { tr!("scales the texture down to fit exactly", "reduz a textura para caber exata") })
                                         .small()
                                         .color(theme::TEXT_DIM),
                                 );
@@ -711,17 +713,17 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
                             ui.end_row();
                         }
                     }
-                    ui.label("Espaçamento");
-                    ui.add(egui::DragValue::new(&mut set.atlas_padding).range(0..=256).suffix(" px"));
+                    ui.label(tr!("Padding", "Espaçamento"));
+                    widgets::num(ui, egui::DragValue::new(&mut set.atlas_padding).range(0..=256).suffix(" px"), "256 px");
                     ui.end_row();
-                    ui.label("Tamanho");
-                    ui.checkbox(&mut st.keep_size, "manter o tamanho atual da tela se couber");
+                    ui.label(tr!("Size", "Tamanho"));
+                    ui.checkbox(&mut st.keep_size, tr!("keep the current canvas size if it fits", "manter o tamanho atual da tela se couber"));
                     ui.end_row();
                     ui.label("");
-                    ui.checkbox(&mut set.atlas_power_of_two, "potência de 2 ao aumentar (512, 1024, 2048…)");
+                    ui.checkbox(&mut set.atlas_power_of_two, tr!("power of 2 when enlarging (512, 1024, 2048…)", "potência de 2 ao aumentar (512, 1024, 2048…)"));
                     ui.end_row();
                 });
-                out = buttons(ui, "Organizar");
+                out = buttons(ui, tr!("Arrange", "Organizar"));
             });
             if out == Outcome::Ok {
                 let (pad, pot) = (app.ed.settings.atlas_padding, app.ed.settings.atlas_power_of_two);
@@ -738,54 +740,54 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
         Dialog::Repeat(st) => {
             let mut out = Outcome::Open;
             let n_sel = app.tab().map_or(0, |t| t.doc.selected_indices().len());
-            let closed = center_modal(ctx, "repeat", "Repetir / clonar", icon::REPEAT, |ui| {
+            let closed = center_modal(ctx, "repeat", tr!("Repeat / clone", "Repetir / clonar"), icon::REPEAT, |ui| {
 
                 egui::Grid::new("repeat").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
-                    ui.label("Direção");
+                    ui.label(tr!("Direction", "Direção"));
                     ui.horizontal(|ui| {
-                        ui.selectable_value(&mut st.axis, Axis::Horizontal, format!("{} Ao lado", icon::ARROWS_HORIZONTAL));
-                        ui.selectable_value(&mut st.axis, Axis::Vertical, format!("{} Embaixo", icon::ARROWS_VERTICAL));
-                        ui.selectable_value(&mut st.axis, Axis::Both, format!("{} Os dois (tile)", icon::GRID_FOUR));
+                        ui.selectable_value(&mut st.axis, Axis::Horizontal, tr!("{} Side by side", "{} Ao lado", icon::ARROWS_HORIZONTAL));
+                        ui.selectable_value(&mut st.axis, Axis::Vertical, tr!("{} Below", "{} Embaixo", icon::ARROWS_VERTICAL));
+                        ui.selectable_value(&mut st.axis, Axis::Both, tr!("{} Both (tile)", "{} Os dois (tile)", icon::GRID_FOUR));
                     });
                     ui.end_row();
                     // Label at the top of its row, next to the first option.
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.add_space(2.0);
-                        ui.add(egui::Label::new("Quantidade").extend());
+                        ui.add(egui::Label::new(tr!("Amount", "Quantidade")).extend());
                     });
                     ui.vertical(|ui| {
-                        ui.radio_value(&mut st.fill_canvas, true, "Até preencher a tela");
+                        ui.radio_value(&mut st.fill_canvas, true, tr!("Until the canvas is filled", "Até preencher a tela"));
                         ui.horizontal(|ui| {
-                            ui.radio_value(&mut st.fill_canvas, false, "Número de cópias:");
+                            ui.radio_value(&mut st.fill_canvas, false, tr!("Number of copies:", "Número de cópias:"));
                             ui.add_enabled_ui(!st.fill_canvas, |ui| {
                                 if st.axis.h() {
-                                    ui.add(egui::DragValue::new(&mut st.nx).range(1..=64).prefix("↔ "));
+                                    widgets::num(ui, egui::DragValue::new(&mut st.nx).range(1..=64).prefix("↔ "), "↔ 64");
                                 }
                                 if st.axis.v() {
-                                    ui.add(egui::DragValue::new(&mut st.ny).range(1..=64).prefix("↕ "));
+                                    widgets::num(ui, egui::DragValue::new(&mut st.ny).range(1..=64).prefix("↕ "), "↕ 64");
                                 }
                             });
                         });
                         ui.add_enabled_ui(!st.fill_canvas, |ui| {
-                            ui.checkbox(&mut st.grow_canvas, "Aumentar a tela para caber");
+                            ui.checkbox(&mut st.grow_canvas, tr!("Enlarge canvas to fit", "Aumentar a tela para caber"));
                         });
                     });
                     ui.end_row();
                     if n_sel > 1 {
-                        ui.label("Camadas");
+                        ui.label(tr!("Layers", "Camadas"));
                         ui.horizontal(|ui| {
-                            ui.selectable_value(&mut st.only_selected, false, "Só a ativa");
-                            ui.selectable_value(&mut st.only_selected, true, format!("As selecionadas ({n_sel})"));
+                            ui.selectable_value(&mut st.only_selected, false, tr!("Active only", "Só a ativa"));
+                            ui.selectable_value(&mut st.only_selected, true, tr!("Selected ({n_sel})", "As selecionadas ({n_sel})";));
                         });
                         ui.end_row();
                     }
                 });
-                out = buttons(ui, "Repetir");
+                out = buttons(ui, tr!("Repeat", "Repetir"));
             });
             if out == Outcome::Ok
                 && let Some(doc) = app.doc_mut() {
                     let idx = if st.only_selected { doc.selected_indices() } else { vec![doc.active] };
-                    doc.checkpoint("Repetir");
+                    doc.checkpoint(tr!("Repeat", "Repetir"));
                     let (dw, dh) = (doc.width as i32, doc.height as i32);
                     for i in idx {
                         let l = &mut doc.layers[i];
@@ -817,12 +819,12 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
         Dialog::ResizeImage { width, height, keep_ratio, nearest } => {
             let mut out = Outcome::Open;
             let (ow, oh) = app.tab().map_or((1, 1), |t| (t.doc.width, t.doc.height));
-            let closed = center_modal(ctx, "resize-image", "Redimensionar imagem", icon::CORNERS_OUT, |ui| {
+            let closed = center_modal(ctx, "resize-image", tr!("Image size", "Redimensionar imagem"), icon::CORNERS_OUT, |ui| {
 
                 ui.horizontal(|ui| {
-                    let rw = ui.add(egui::DragValue::new(width).range(1..=16384).suffix(" px"));
+                    let rw = widgets::num(ui, egui::DragValue::new(width).range(1..=16384).suffix(" px"), "16384 px");
                     ui.label("×");
-                    let rh = ui.add(egui::DragValue::new(height).range(1..=16384).suffix(" px"));
+                    let rh = widgets::num(ui, egui::DragValue::new(height).range(1..=16384).suffix(" px"), "16384 px");
                     if *keep_ratio && rw.changed() {
                         *height = ((*width as f32 * oh as f32 / ow as f32).round() as u32).max(1);
                     }
@@ -845,11 +847,11 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.checkbox(keep_ratio, "Manter proporção");
-                    widgets::help(ui, "Muda a escala do documento inteiro (todas as camadas, máscaras e posições).\nPara uma camada só, use a ferramenta Transformar (T).");
+                    ui.checkbox(keep_ratio, tr!("Keep aspect ratio", "Manter proporção"));
+                    widgets::help(ui, tr!("Scales the whole document (all layers, masks and positions).\nFor a single layer, use the Transform tool (T).", "Muda a escala do documento inteiro (todas as camadas, máscaras e posições).\nPara uma camada só, use a ferramenta Transformar (T)."));
                 });
-                ui.checkbox(nearest, "Pixel art (sem suavizar)");
-                out = buttons(ui, "Redimensionar");
+                ui.checkbox(nearest, tr!("Pixel art (no smoothing)", "Pixel art (sem suavizar)"));
+                out = buttons(ui, tr!("Resize", "Redimensionar"));
             });
             if out == Outcome::Ok {
                 let (w, h, nearest) = (*width, *height, *nearest);
@@ -865,18 +867,18 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
 
         Dialog::CanvasSize { width, height, center } => {
             let mut out = Outcome::Open;
-            let closed = center_modal(ctx, "canvas-size", "Tamanho da tela", icon::CROP, |ui| {
+            let closed = center_modal(ctx, "canvas-size", tr!("Canvas size", "Tamanho da tela"), icon::CROP, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(width).range(1..=16384).suffix(" px"));
+                    widgets::num(ui, egui::DragValue::new(width).range(1..=16384).suffix(" px"), "16384 px");
                     ui.label("×");
-                    ui.add(egui::DragValue::new(height).range(1..=16384).suffix(" px"));
+                    widgets::num(ui, egui::DragValue::new(height).range(1..=16384).suffix(" px"), "16384 px");
                 });
-                ui.checkbox(center, "Centralizar conteúdo");
-                out = buttons(ui, "Aplicar");
+                ui.checkbox(center, tr!("Center content", "Centralizar conteúdo"));
+                out = buttons(ui, tr!("Apply", "Aplicar"));
             });
             if out == Outcome::Ok {
                 if let Some(doc) = app.doc_mut() {
-                    doc.checkpoint("Tamanho da tela");
+                    doc.checkpoint(tr!("Canvas size", "Tamanho da tela"));
                     if *center {
                         let dx = (*width as i32 - doc.width as i32) / 2;
                         let dy = (*height as i32 - doc.height as i32) / 2;
@@ -900,17 +902,17 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
             let i = *i;
             let name = app.tabs.get(i).map(|t| t.doc.name.clone()).unwrap_or_default();
             let mut choice = None;
-            let closed = center_modal(ctx, "confirm-close", "Salvar alterações?", icon::FLOPPY_DISK, |ui| {
-                ui.label(format!("\"{name}\" tem alterações que não foram salvas."));
+            let closed = center_modal(ctx, "confirm-close", tr!("Save changes?", "Salvar alterações?"), icon::FLOPPY_DISK, |ui| {
+                ui.label(tr!("\"{name}\" has unsaved changes.", "\"{name}\" tem alterações que não foram salvas.";));
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(RichText::new("Salvar").color(Color32::WHITE)).fill(theme::ACCENT)).clicked() {
+                    if ui.add(egui::Button::new(RichText::new(tr!("Save", "Salvar")).color(Color32::WHITE)).fill(theme::ACCENT)).clicked() {
                         choice = Some(0);
                     }
-                    if ui.button(RichText::new("Não salvar").color(theme::DANGER)).clicked() {
+                    if ui.button(RichText::new(tr!("Don't save", "Não salvar")).color(theme::DANGER)).clicked() {
                         choice = Some(1);
                     }
-                    if ui.button("Cancelar").clicked() {
+                    if ui.button(tr!("Cancel", "Cancelar")).clicked() {
                         choice = Some(2);
                     }
                 });
@@ -935,17 +937,17 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
         Dialog::ConfirmQuit => {
             let names: Vec<String> = app.tabs.iter().filter(|t| t.doc.dirty).map(|t| t.doc.name.clone()).collect();
             let mut choice = None;
-            let closed = center_modal(ctx, "confirm-quit", "Sair do TexFlow?", icon::WARNING_CIRCLE, |ui| {
-                ui.label("Estes documentos têm alterações não salvas:");
+            let closed = center_modal(ctx, "confirm-quit", tr!("Quit TexFlow?", "Sair do TexFlow?"), icon::WARNING_CIRCLE, |ui| {
+                ui.label(tr!("These documents have unsaved changes:", "Estes documentos têm alterações não salvas:"));
                 for n in &names {
                     ui.label(RichText::new(format!("• {n}")).color(theme::TEXT_DIM));
                 }
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if ui.button(RichText::new("Sair sem salvar").color(theme::DANGER)).clicked() {
+                    if ui.button(RichText::new(tr!("Quit without saving", "Sair sem salvar")).color(theme::DANGER)).clicked() {
                         choice = Some(true);
                     }
-                    if ui.button("Cancelar").clicked() {
+                    if ui.button(tr!("Cancel", "Cancelar")).clicked() {
                         choice = Some(false);
                     }
                 });
@@ -1001,35 +1003,35 @@ fn seamless_dialog(app: &mut TexFlowApp, ctx: &egui::Context, s: &mut SeamlessSt
     }
 
     let mut out = Outcome::Open;
-    let closed = center_modal(ctx, "seamless", "Criar textura seamless", icon::INFINITY, |ui| {
+    let closed = center_modal(ctx, "seamless", tr!("Make seamless texture", "Criar textura seamless"), icon::INFINITY, |ui| {
         ui.label(
             RichText::new(if s.from_selection {
-                "Usando a área selecionada da camada (útil para trim sheets: faça uma faixa de cada vez)."
+                tr!("Using the selected area of the layer (useful for trim sheets: do one strip at a time).", "Usando a área selecionada da camada (útil para trim sheets: faça uma faixa de cada vez).")
             } else {
-                "Usando a camada inteira. Para fazer só uma faixa, selecione-a antes com a ferramenta de seleção (M)."
+                tr!("Using the whole layer. To do only one strip, select it first with the selection tool (M).", "Usando a camada inteira. Para fazer só uma faixa, selecione-a antes com a ferramenta de seleção (M).")
             })
             .small()
             .color(theme::TEXT_DIM),
         );
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label("Repetir na");
+            ui.label(tr!("Repeat along", "Repetir na"));
             for a in [Axis::Horizontal, Axis::Vertical, Axis::Both] {
                 ui.selectable_value(&mut s.params.axis, a, a.label());
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Mistura das bordas");
+            ui.label(tr!("Edge blend", "Mistura das bordas"));
             let mut pct = s.params.overlap * 100.0;
             if widgets::slider(ui, &mut pct, 2.0..=50.0, "%").changed() {
                 s.params.overlap = pct / 100.0;
             }
         });
-        ui.add_enabled(!s.from_selection, egui::Checkbox::new(&mut s.params.keep_size, "Manter o tamanho original"));
-        ui.checkbox(&mut s.new_layer, "Criar como nova camada");
+        ui.add_enabled(!s.from_selection, egui::Checkbox::new(&mut s.params.keep_size, tr!("Keep original size", "Manter o tamanho original")));
+        ui.checkbox(&mut s.new_layer, tr!("Create as new layer", "Criar como nova camada"));
 
         ui.add_space(10.0);
-        theme::section(ui, "Prévia repetida");
+        theme::section(ui, tr!("Tiled preview", "Prévia repetida"));
         if let Some(tex) = &s.tex {
             let (rx, ry) = match s.params.axis {
                 Axis::Horizontal => (3.0, 1.0),
@@ -1042,7 +1044,7 @@ fn seamless_dialog(app: &mut TexFlowApp, ctx: &egui::Context, s: &mut SeamlessSt
             ui.painter().rect_filled(r, 6.0, Color32::from_gray(0x30));
             ui.painter().image(tex.id(), r, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(rx, ry)), Color32::WHITE);
         }
-        out = buttons(ui, "Aplicar");
+        out = buttons(ui, tr!("Apply", "Aplicar"));
     });
 
     if out == Outcome::Ok {
@@ -1075,7 +1077,7 @@ pub fn resize_document(doc: &mut Document, w: u32, h: u32, nearest: bool) {
     if (w, h) == (doc.width, doc.height) {
         return;
     }
-    doc.checkpoint("Redimensionar imagem");
+    doc.checkpoint(tr!("Image size", "Redimensionar imagem"));
     let (sx, sy) = (w as f32 / doc.width as f32, h as f32 / doc.height as f32);
     let filter = if nearest { image::imageops::FilterType::Nearest } else { image::imageops::FilterType::CatmullRom };
     for l in &mut doc.layers {
@@ -1104,7 +1106,7 @@ fn arrange_atlas(doc: &mut Document, st: &AtlasState, pad: u32, pot: bool) {
     if idx.is_empty() {
         return;
     }
-    doc.checkpoint("Organizar atlas");
+    doc.checkpoint(tr!("Arrange atlas", "Organizar atlas"));
     // Keep the order the user sees (top to bottom, left to right).
     idx.sort_by_key(|&i| match st.mode {
         AtlasMode::Columns => (doc.layers[i].x, doc.layers[i].y),
@@ -1305,14 +1307,14 @@ fn pack_dialog(app: &mut TexFlowApp, ctx: &egui::Context, s: &mut PackState) -> 
 
     let mut out = Outcome::Open;
     let mut open_file: Option<usize> = None;
-    let closed = center_modal(ctx, "pack", "Empacotar canais", icon::STACK_SIMPLE, |ui| {
+    let closed = center_modal(ctx, "pack", tr!("Pack channels", "Empacotar canais"), icon::STACK_SIMPLE, |ui| {
         ui.set_width(640.0);
-        ui.label(RichText::new("Cada canal da textura final recebe um mapa em tons de cinza (AO, roughness, metallic…): de uma camada, de um arquivo ou um valor fixo.").color(theme::TEXT_DIM));
+        ui.label(RichText::new(tr!("Each channel of the final texture gets a grayscale map (AO, roughness, metallic…): from a layer, from a file or a constant value.", "Cada canal da textura final recebe um mapa em tons de cinza (AO, roughness, metallic…): de uma camada, de um arquivo ou um valor fixo.")).color(theme::TEXT_DIM));
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label("Modelo:");
-            for l in &PACK_LAYOUTS {
-                if ui.button(l.0).on_hover_text(format!("{}\nEscolhe sozinho as camadas pelo nome (ex.: \"rough\", \"metal\", \"ao\").", l.1)).clicked() {
+            ui.label(tr!("Template:", "Modelo:"));
+            for l in &pack_layouts() {
+                if ui.button(l.0).on_hover_text(tr!("{}\nPicks the layers automatically by name (e.g. \"rough\", \"metal\", \"ao\").", "{}\nEscolhe sozinho as camadas pelo nome (ex.: \"rough\", \"metal\", \"ao\").", l.1)).clicked() {
                     let names: Vec<(u64, String)> = layers.iter().map(|l| (l.0, l.1.clone())).collect();
                     apply_layout(s, l, &names);
                 }
@@ -1339,46 +1341,46 @@ fn pack_dialog(app: &mut TexFlowApp, ctx: &egui::Context, s: &mut PackState) -> 
                                         ui.label(RichText::new(row.hint).strong());
                                     }
                                     let current = match row.src {
-                                        PackSrc::Layer(id) => layers.iter().find(|l| l.0 == id).map_or("(camada removida)".to_owned(), |l| format!("{} {}", icon::STACK, l.1)),
+                                        PackSrc::Layer(id) => layers.iter().find(|l| l.0 == id).map_or(tr!("(layer removed)", "(camada removida)").to_owned(), |l| format!("{} {}", icon::STACK, l.1)),
                                         PackSrc::File(f) => s.files.get(f).map_or("?".to_owned(), |f| format!("{} {}", icon::FILE_IMAGE, f.0)),
-                                        PackSrc::Constant => format!("{} Valor fixo", icon::HASH),
+                                        PackSrc::Constant => tr!("{} Constant value", "{} Valor fixo", icon::HASH),
                                     };
                                     egui::ComboBox::from_id_salt(("pack-src", i)).selected_text(current).width(200.0).truncate().show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut row.src, PackSrc::Constant, format!("{} Valor fixo", icon::HASH));
+                                        ui.selectable_value(&mut row.src, PackSrc::Constant, tr!("{} Constant value", "{} Valor fixo", icon::HASH));
                                         if !layers.is_empty() {
-                                            ui.label(RichText::new("Camadas").small().color(theme::TEXT_DIM));
+                                            ui.label(RichText::new(tr!("Layers", "Camadas")).small().color(theme::TEXT_DIM));
                                         }
                                         for l in layers.iter().rev() {
                                             ui.selectable_value(&mut row.src, PackSrc::Layer(l.0), format!("{} {}", icon::STACK, l.1));
                                         }
                                         if !s.files.is_empty() {
-                                            ui.label(RichText::new("Arquivos").small().color(theme::TEXT_DIM));
+                                            ui.label(RichText::new(tr!("Files", "Arquivos")).small().color(theme::TEXT_DIM));
                                         }
                                         for (fi, f) in s.files.iter().enumerate() {
                                             ui.selectable_value(&mut row.src, PackSrc::File(fi), format!("{} {}", icon::FILE_IMAGE, f.0));
                                         }
                                     });
-                                    if ui.button(icon::FOLDER_OPEN).on_hover_text("Abrir um mapa do computador para este canal").clicked() {
+                                    if ui.button(icon::FOLDER_OPEN).on_hover_text(tr!("Open a map from your computer for this channel", "Abrir um mapa do computador para este canal")).clicked() {
                                         open_file = Some(i);
                                     }
                                 });
                                 ui.horizontal(|ui| {
                                     if row.src == PackSrc::Constant {
                                         let mut v = row.constant as f32;
-                                        ui.label(RichText::new("valor").small().color(theme::TEXT_DIM));
+                                        ui.label(RichText::new(tr!("value", "valor")).small().color(theme::TEXT_DIM));
                                         if widgets::slider(ui, &mut v, 0.0..=255.0, "").changed() {
                                             row.constant = v.round() as u8;
                                         }
                                     } else {
-                                        ui.label(RichText::new("usar").small().color(theme::TEXT_DIM));
+                                        ui.label(RichText::new(tr!("use", "usar")).small().color(theme::TEXT_DIM));
                                         for c in Channel::ALL {
-                                            let name = if c == Channel::Luma { "Cinza" } else { c.short() };
+                                            let name = if c == Channel::Luma { tr!("Gray", "Cinza") } else { c.short() };
                                             ui.selectable_value(&mut row.channel, c, name).on_hover_text(match c {
-                                                Channel::Luma => "Brilho da imagem (o normal para mapas em tons de cinza)",
-                                                _ => "Só este canal da imagem de origem",
+                                                Channel::Luma => tr!("Image brightness (the usual choice for grayscale maps)", "Brilho da imagem (o normal para mapas em tons de cinza)"),
+                                                _ => tr!("Only this channel of the source image", "Só este canal da imagem de origem"),
                                             });
                                         }
-                                        ui.toggle_value(&mut row.invert, format!("{} Inverter", icon::SWAP)).on_hover_text("Branco vira preto (ex.: roughness → smoothness)");
+                                        ui.toggle_value(&mut row.invert, tr!("{} Invert", "{} Inverter", icon::SWAP)).on_hover_text(tr!("White becomes black (e.g. roughness → smoothness)", "Branco vira preto (ex.: roughness → smoothness)"));
                                     }
                                 });
                             });
@@ -1393,7 +1395,7 @@ fn pack_dialog(app: &mut TexFlowApp, ctx: &egui::Context, s: &mut PackState) -> 
             });
             // ---- result
             ui.vertical(|ui| {
-                theme::section(ui, "Resultado (RGB)");
+                theme::section(ui, tr!("Result (RGB)", "Resultado (RGB)"));
                 if let Some(t) = s.previews.get(4) {
                     let size = t.resolution_vec2() * (160.0 / t.resolution_vec2().max_elem());
                     ui.add(egui::Image::new((t.id(), size)).corner_radius(6));
@@ -1408,11 +1410,11 @@ fn pack_dialog(app: &mut TexFlowApp, ctx: &egui::Context, s: &mut PackState) -> 
         });
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label("Tamanho");
-            ui.add(egui::DragValue::new(&mut s.width).range(1..=16384).suffix(" px"));
+            ui.label(tr!("Size", "Tamanho"));
+            widgets::num(ui, egui::DragValue::new(&mut s.width).range(1..=16384).suffix(" px"), "16384 px");
             ui.label("×");
-            ui.add(egui::DragValue::new(&mut s.height).range(1..=16384).suffix(" px"));
-            if ui.small_button("do maior mapa").on_hover_text("Usa o tamanho do maior mapa escolhido").clicked() {
+            widgets::num(ui, egui::DragValue::new(&mut s.height).range(1..=16384).suffix(" px"), "16384 px");
+            if ui.small_button(tr!("from largest map", "do maior mapa")).on_hover_text(tr!("Uses the size of the largest chosen map", "Usa o tamanho do maior mapa escolhido")).clicked() {
                 let (imgs, _) = pack_sources(s, doc);
                 if let Some(m) = imgs.iter().max_by_key(|i| i.width() * i.height()) {
                     (s.width, s.height) = m.dimensions();
@@ -1420,18 +1422,18 @@ fn pack_dialog(app: &mut TexFlowApp, ctx: &egui::Context, s: &mut PackState) -> 
             }
             ui.separator();
             ui.add_enabled_ui(s.has_doc, |ui| {
-                ui.selectable_value(&mut s.new_doc, false, "Nova camada");
+                ui.selectable_value(&mut s.new_doc, false, tr!("New layer", "Nova camada"));
             });
-            ui.selectable_value(&mut s.new_doc, true, "Nova textura (aba)");
+            ui.selectable_value(&mut s.new_doc, true, tr!("New texture (tab)", "Nova textura (aba)"));
         });
-        out = buttons(ui, "Criar");
+        out = buttons(ui, tr!("Create", "Criar"));
     });
 
     if let Some(i) = open_file
-        && let Some(path) = rfd::FileDialog::new().set_title("Abrir mapa").add_filter("Imagens", crate::io::IMAGE_EXTENSIONS).pick_file() {
+        && let Some(path) = rfd::FileDialog::new().set_title(tr!("Open map", "Abrir mapa")).add_filter(tr!("Images", "Imagens"), crate::io::IMAGE_EXTENSIONS).pick_file() {
             match crate::io::load_image(&path) {
                 Ok(img) => {
-                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("arquivo").to_owned();
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or(tr!("file", "arquivo")).to_owned();
                     if s.files.is_empty() && !s.has_doc {
                         (s.width, s.height) = img.dimensions();
                     }
@@ -1448,10 +1450,10 @@ fn pack_dialog(app: &mut TexFlowApp, ctx: &egui::Context, s: &mut PackState) -> 
         let refs: Vec<&RgbaImage> = imgs.iter().map(|i| &**i).collect();
         let img = channels::pack(s.width, s.height, &refs, sources);
         if s.new_doc || !s.has_doc {
-            app.add_tab(Document::with_layer("Canais empacotados", Layer::new("Canais empacotados", img)));
+            app.add_tab(Document::with_layer(tr!("Packed channels", "Canais empacotados"), Layer::new(tr!("Packed channels", "Canais empacotados"), img)));
         } else if let Some(doc) = app.doc_mut() {
-            doc.checkpoint("Empacotar canais");
-            doc.add_layer(Layer::new("Canais empacotados", img));
+            doc.checkpoint(tr!("Pack channels", "Empacotar canais"));
+            doc.add_layer(Layer::new(tr!("Packed channels", "Canais empacotados"), img));
         }
         return false;
     }

@@ -18,11 +18,11 @@ impl Channel {
 
     pub fn label(self) -> &'static str {
         match self {
-            Channel::R => "Vermelho (R)",
-            Channel::G => "Verde (G)",
-            Channel::B => "Azul (B)",
+            Channel::R => tr!("Red (R)", "Vermelho (R)"),
+            Channel::G => tr!("Green (G)", "Verde (G)"),
+            Channel::B => tr!("Blue (B)", "Azul (B)"),
             Channel::A => "Alpha (A)",
-            Channel::Luma => "Luminância",
+            Channel::Luma => tr!("Luminance", "Luminância"),
         }
     }
 

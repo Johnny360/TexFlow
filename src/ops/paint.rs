@@ -246,6 +246,12 @@ pub struct ShapeStyle {
     pub fill: Option<([u8; 4], [u8; 4])>,
     /// Border colour and width, drawn inside the shape.
     pub stroke: Option<([u8; 4], f32)>,
+    /// Direction of a gradient fill in degrees: 0 = top to bottom, 90 = left to right.
+    #[serde(default)]
+    pub angle: f32,
+    /// Gradient from the centre out, instead of along `angle`.
+    #[serde(default)]
+    pub radial: bool,
 }
 
 /// Draws an anti-aliased rectangle or ellipse filling a `w`×`h` image.
@@ -267,6 +273,7 @@ pub fn render_shape(w: u32, h: u32, st: &ShapeStyle) -> RgbaImage {
         }
     };
     let cov = |d: f32| (0.5 - d).clamp(0.0, 1.0);
+    let dir = (st.angle.to_radians().sin(), st.angle.to_radians().cos());
     let mut img = RgbaImage::new(w, h);
     for (x, y, p) in img.enumerate_pixels_mut() {
         let d = dist(x as f32 + 0.5, y as f32 + 0.5);
@@ -275,9 +282,20 @@ pub fn render_shape(w: u32, h: u32, st: &ShapeStyle) -> RgbaImage {
             continue;
         }
         let inner = st.stroke.map_or(outer, |(_, sw)| cov(d + sw.max(0.0)));
-        if let Some((top, bottom)) = st.fill {
-            let t = if h > 1 { y as f32 / (h - 1) as f32 } else { 0.0 };
-            let g = Gradient { a: (0.0, 0.0), b: (0.0, 1.0), radial: false, c0: top, c1: bottom };
+        if let Some((first, second)) = st.fill {
+            let t = if first == second {
+                0.0
+            } else {
+                let (px, py) = (x as f32 + 0.5 - hw, y as f32 + 0.5 - hh);
+                if st.radial {
+                    ((px / hw.max(0.5)).powi(2) + (py / hh.max(0.5)).powi(2)).sqrt().min(1.0)
+                } else {
+                    let (dx, dy) = (dir.0, dir.1);
+                    let extent = (hw * dx.abs() + hh * dy.abs()).max(0.5);
+                    ((px * dx + py * dy) / extent * 0.5 + 0.5).clamp(0.0, 1.0)
+                }
+            };
+            let g = Gradient { a: (0.0, 0.0), b: (0.0, 1.0), radial: false, c0: first, c1: second };
             over(&mut p.0, g.color(t), inner);
         }
         if let Some((c, _)) = st.stroke {
@@ -302,7 +320,7 @@ mod shape_tests {
 
     #[test]
     fn stroked_rect_is_hollow() {
-        let st = ShapeStyle { ellipse: false, radius: 0.0, fill: None, stroke: Some(([255, 0, 0, 255], 2.0)) };
+        let st = ShapeStyle { ellipse: false, radius: 0.0, fill: None, stroke: Some(([255, 0, 0, 255], 2.0)), angle: 0.0, radial: false };
         let img = render_shape(10, 10, &st);
         assert_eq!(img.get_pixel(0, 5).0, [255, 0, 0, 255]);
         assert_eq!(img.get_pixel(5, 5).0[3], 0);
@@ -310,9 +328,22 @@ mod shape_tests {
 
     #[test]
     fn ellipse_leaves_corners_empty() {
-        let st = ShapeStyle { ellipse: true, radius: 0.0, fill: Some(([0, 255, 0, 255], [0, 255, 0, 255])), stroke: None };
+        let st = ShapeStyle { ellipse: true, radius: 0.0, fill: Some(([0, 255, 0, 255], [0, 255, 0, 255])), stroke: None, angle: 0.0, radial: false };
         let img = render_shape(20, 20, &st);
         assert_eq!(img.get_pixel(0, 0).0[3], 0);
         assert_eq!(img.get_pixel(10, 10).0, [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn gradient_angle_turns_the_fill() {
+        let st = ShapeStyle { ellipse: false, radius: 0.0, fill: Some(([255, 0, 0, 255], [0, 0, 255, 255])), stroke: None, angle: 90.0, radial: false };
+        let img = render_shape(40, 20, &st);
+        // 90°: left to right, so the left column is red and the right one blue, top and bottom alike.
+        assert!(img.get_pixel(0, 0).0[0] > 200 && img.get_pixel(0, 19).0[0] > 200);
+        assert!(img.get_pixel(39, 0).0[2] > 200 && img.get_pixel(39, 19).0[2] > 200);
+        let st = ShapeStyle { angle: 0.0, ..st };
+        let img = render_shape(40, 20, &st);
+        assert!(img.get_pixel(0, 0).0[0] > 200 && img.get_pixel(39, 0).0[0] > 200);
+        assert!(img.get_pixel(0, 19).0[2] > 200);
     }
 }

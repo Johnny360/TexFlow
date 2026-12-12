@@ -1,13 +1,14 @@
 //! The canvas: draws the document with GPU textures (one per layer) and runs the tools.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2, pos2, vec2};
 use egui_phosphor::regular as icon;
 use image::{GrayImage, RgbaImage, imageops};
 
 use crate::app::{CanvasBg, Editor, GridMode, SelShape, Settings, ShapeFill, ShapeKind, Tab, Tool, layer_weight, with_alpha_lock};
-use crate::doc::{BlendMode, Document, IRect, Layer, Selection, Target, composite_layers};
+use crate::doc::{BlendMode, Document, Frame, IRect, Layer, Selection, Target, composite_layers};
 use crate::ops::atlas::{self, Guide};
 use crate::ops::paint;
 use crate::ops::transform::{self, Placement};
@@ -46,6 +47,8 @@ pub struct Textures {
     blend_group: Option<CompTex>,
     /// Corner preview of the final texture.
     preview: Option<CompTex>,
+    /// Transform source of the layer being transformed: (layer id, source pointer, rev).
+    source: Option<(u64, usize, u64, TextureHandle)>,
 }
 
 struct CompTex {
@@ -120,6 +123,31 @@ impl Textures {
             self.layers.clear();
             self.masks.clear();
         }
+    }
+
+    /// The unrotated pixels a transformed layer was drawn from (see [`Frame`]).
+    pub fn source(&mut self, ctx: &egui::Context, l: &Layer) -> egui::TextureId {
+        let Some(f) = l.frame() else { return self.layer(ctx, l) };
+        let key = (l.id, Arc::as_ptr(&f.source) as usize, l.rev);
+        if let Some(s) = &self.source
+            && (s.0, s.1, s.2) == key
+        {
+            return s.3.id();
+        }
+        let mut tmp = l.clone();
+        tmp.image = f.source.clone();
+        tmp.mask = f.mask.clone();
+        let size = [tmp.width() as usize, tmp.height() as usize];
+        let all = IRect::new(0, 0, size[0] as i32, size[1] as i32);
+        let ci = if tmp.is_plain() {
+            egui::ColorImage::from_rgba_unmultiplied(size, tmp.image.as_raw())
+        } else {
+            egui::ColorImage::from_rgba_unmultiplied(size, &tmp.effective_rgba(all))
+        };
+        let tex = ctx.load_texture("transform-source", ci, self.opts());
+        let id = tex.id();
+        self.source = Some((key.0, key.1, key.2, tex));
+        id
     }
 
     pub fn layer(&mut self, ctx: &egui::Context, l: &Layer) -> egui::TextureId {
@@ -280,7 +308,8 @@ pub enum Drag {
 
 /// Selected pixels lifted out of their layer while the move tool drags them.
 /// One edge of the selection outline, in document pixels.
-pub type Segment = [(f32, f32); 2];
+/// A run of the selection outline, in document pixels.
+pub type Polyline = Vec<(f32, f32)>;
 
 pub struct Floating {
     pub layer_id: u64,
@@ -454,7 +483,9 @@ pub fn show(ui: &mut egui::Ui, tab: &mut Tab, ed: &mut Editor, blocked: Blocked)
         .filter(|(i, l)| l.visible && (group_top.is_none_or(|k| *i > k) || Some(*i) == trans_idx))
         .map(|(_, l)| {
             let place = transforming.filter(|(id, _)| *id == l.id).map(|(_, p)| p);
-            (ed.textures.layer(&ctx, l), xf.rect(l.rect()), l.opacity, place)
+            // While transforming, the box shows the pixels the result will be drawn from.
+            let tex = if place.is_some() && l.frame().is_some() { ed.textures.source(&ctx, l) } else { ed.textures.layer(&ctx, l) };
+            (tex, xf.rect(l.rect()), l.opacity, place)
         })
         .collect();
     let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
@@ -600,22 +631,20 @@ pub fn show(ui: &mut egui::Ui, tab: &mut Tab, ed: &mut Editor, blocked: Blocked)
             if let Some(sel) = &doc.selection {
                 let key = std::sync::Arc::as_ptr(&sel.mask) as usize;
                 if ed.sel_edges.as_ref().is_none_or(|(k, _)| *k != key) {
-                    ed.sel_edges = Some((key, selection_edges(&sel.mask, sel.bounds)));
+                    ed.sel_edges = Some((key, chain_edges(selection_edges(&sel.mask, sel.bounds))));
                 }
                 let off = ed.floating.as_ref().map_or((0.0, 0.0), |f| (f.dx as f32, f.dy as f32));
-                let edges = &ed.sel_edges.as_ref().unwrap().1;
-                if edges.len() > 40_000 {
+                let lines = &ed.sel_edges.as_ref().unwrap().1;
+                if lines.iter().map(Vec::len).sum::<usize>() > 60_000 {
                     dashed_rect(&painter, xf.rect(IRect { x: sel.bounds.x + off.0 as i32, y: sel.bounds.y + off.1 as i32, ..sel.bounds }), t);
                 } else {
-                    let phase = (t * 20.0) as f32 % 8.0;
-                    let mut white = Vec::with_capacity(edges.len());
-                    for [a, b] in edges {
-                        let (a, b) = (xf.to_screen(a.0 + off.0, a.1 + off.1), xf.to_screen(b.0 + off.0, b.1 + off.1));
-                        painter.line_segment([a, b], Stroke::new(1.0, Color32::BLACK));
-                        white.push((a, b));
-                    }
-                    for (a, b) in white {
-                        painter.extend(egui::Shape::dashed_line_with_offset(&[a, b], Stroke::new(1.0, Color32::WHITE), &[4.0], &[4.0], phase + a.x + a.y));
+                    // Black line with white dashes that run along it ("marching ants"). The dashes
+                    // follow each whole outline, so they keep their length at any zoom.
+                    let phase = (t * 16.0) as f32 % 8.0;
+                    for line in lines {
+                        let pts: Vec<Pos2> = line.iter().map(|p| xf.to_screen(p.0 + off.0, p.1 + off.1)).collect();
+                        painter.add(egui::Shape::line(pts.clone(), Stroke::new(1.0, Color32::BLACK)));
+                        painter.extend(egui::Shape::dashed_line_with_offset(&pts, Stroke::new(1.0, Color32::WHITE), &[4.0], &[4.0], phase));
                     }
                 }
                 ctx.request_repaint_after(std::time::Duration::from_millis(60));
@@ -672,7 +701,7 @@ pub fn show(ui: &mut egui::Ui, tab: &mut Tab, ed: &mut Editor, blocked: Blocked)
     if let (Some(p), true) = (hover, locked) {
         ctx.set_cursor_icon(egui::CursorIcon::NotAllowed);
         let font = egui::FontId::proportional(12.0);
-        let txt = format!("{} Camada travada", egui_phosphor::regular::LOCK);
+        let txt = tr!("{} Layer locked", "{} Camada travada", egui_phosphor::regular::LOCK);
         let g = painter.layout_no_wrap(txt, font, theme::WARN);
         let r = egui::Rect::from_min_size(p + egui::vec2(14.0, 14.0), g.size()).expand2(egui::vec2(6.0, 3.0));
         painter.rect_filled(r, 4.0, Color32::from_black_alpha(200));
@@ -705,6 +734,7 @@ pub fn show(ui: &mut egui::Ui, tab: &mut Tab, ed: &mut Editor, blocked: Blocked)
                 Some(Handle::Scale(..)) => egui::CursorIcon::ResizeVertical,
                 None => egui::CursorIcon::Default,
             },
+            (_, Tool::Text, _) => egui::CursorIcon::Text,
             _ => egui::CursorIcon::Crosshair,
         };
         ctx.set_cursor_icon(icon);
@@ -740,10 +770,38 @@ fn draw_preview(painter: &egui::Painter, rect: Rect, doc: &Document, ed: &mut Ed
     painter.image(checker, r, Rect::from_min_max(Pos2::ZERO, pos2(r.width() / 12.0, r.height() / 12.0)), Color32::WHITE);
     let n = if ed.settings.preview_tiled { 2.0 } else { 1.0 };
     painter.image(tex, r, Rect::from_min_max(Pos2::ZERO, pos2(n, n)), Color32::WHITE);
-    painter.text(frame.left_top() + vec2(8.0, -8.0), egui::Align2::LEFT_BOTTOM, if n > 1.0 { "Prévia 2×2" } else { "Prévia" }, egui::FontId::proportional(11.0), theme::TEXT_DIM);
+    painter.text(frame.left_top() + vec2(8.0, -8.0), egui::Align2::LEFT_BOTTOM, if n > 1.0 { tr!("Preview 2×2", "Prévia 2×2") } else { tr!("Preview", "Prévia") }, egui::FontId::proportional(11.0), theme::TEXT_DIM);
 }
 
 /// Outline of a selection mask as horizontal and vertical segments (document pixels).
+/// Joins outline pieces that share an end into continuous lines.
+fn chain_edges(edges: Vec<[(f32, f32); 2]>) -> Vec<Polyline> {
+    let key = |p: (f32, f32)| (p.0 as i32, p.1 as i32);
+    let mut at: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (i, [a, b]) in edges.iter().enumerate() {
+        at.entry(key(*a)).or_default().push(i);
+        at.entry(key(*b)).or_default().push(i);
+    }
+    let mut used = vec![false; edges.len()];
+    let mut out = Vec::new();
+    for start in 0..edges.len() {
+        if used[start] {
+            continue;
+        }
+        used[start] = true;
+        let mut line = vec![edges[start][0], edges[start][1]];
+        let mut end = edges[start][1];
+        while let Some(&next) = at.get(&key(end)).and_then(|v| v.iter().find(|&&j| !used[j])) {
+            used[next] = true;
+            let [a, b] = edges[next];
+            end = if key(a) == key(end) { b } else { a };
+            line.push(end);
+        }
+        out.push(line);
+    }
+    out
+}
+
 fn selection_edges(m: &GrayImage, b: IRect) -> Vec<[(f32, f32); 2]> {
     let (w, h) = (m.width() as i32, m.height() as i32);
     let on = |x: i32, y: i32| x >= 0 && y >= 0 && x < w && y < h && m.get_pixel(x as u32, y as u32).0[0] >= 128;
@@ -817,9 +875,9 @@ fn target_badge(ui: &mut egui::Ui, rect: Rect, doc: &Document, ed: &mut Editor) 
     let Some(l) = doc.active_layer() else { return };
     let text = match ed.target {
         Target::Pixels => return,
-        Target::LayerMask if l.mask.is_some() => format!("Editando a MÁSCARA da camada \"{}\"", l.name),
+        Target::LayerMask if l.mask.is_some() => tr!("Editing the MASK of layer \"{}\"", "Editando a MÁSCARA da camada \"{}\"", l.name),
         Target::AdjustmentMask(id) => match l.adjustment(id) {
-            Some(a) => format!("Editando a MÁSCARA do ajuste \"{}\"", a.name),
+            Some(a) => tr!("Editing the MASK of adjustment \"{}\"", "Editando a MÁSCARA do ajuste \"{}\"", a.name),
             None => return,
         },
         _ => return,
@@ -834,9 +892,9 @@ fn target_badge(ui: &mut egui::Ui, rect: Rect, doc: &Document, ed: &mut Editor) 
                     ui.label(RichText::new(text).strong());
                 });
                 ui.horizontal(|ui| {
-                    crate::widgets::help(ui, "Pincel branco: mostra / aplica.\nBorracha (ou pincel preto): esconde / remove.\nSeleção + balde: preenche a área toda.");
-                    ui.checkbox(&mut ed.settings.mask_overlay, RichText::new("Mostrar máscara em vermelho").small());
-                    if ui.small_button("Voltar aos pixels").clicked() {
+                    crate::widgets::help(ui, tr!("White brush: reveals / applies.\nEraser (or black brush): hides / removes.\nSelection + paint bucket: fills the whole area.", "Pincel branco: mostra / aplica.\nBorracha (ou pincel preto): esconde / remove.\nSeleção + balde: preenche a área toda."));
+                    ui.checkbox(&mut ed.settings.mask_overlay, RichText::new(tr!("Show mask in red", "Mostrar máscara em vermelho")).small());
+                    if ui.small_button(tr!("Back to pixels", "Voltar aos pixels")).clicked() {
                         ed.target = Target::Pixels;
                     }
                 });
@@ -928,7 +986,8 @@ fn transformed_alpha(l: &Layer, t: &TransformState, p: Pos2) -> u8 {
     if !(0.0..1.0).contains(&su) || !(0.0..1.0).contains(&sv) {
         return 0;
     }
-    l.image.get_pixel((su * l.width() as f32) as u32, (sv * l.height() as f32) as u32).0[3]
+    let img = l.frame().map_or(&l.image, |f| &f.source);
+    img.get_pixel(((su * img.width() as f32) as u32).min(img.width() - 1), ((sv * img.height() as f32) as u32).min(img.height() - 1)).0[3]
 }
 
 /// Lines of the reference grid, in document pixels (both borders included).
@@ -1016,7 +1075,7 @@ fn snap_scale(p: Placement, sx: i8, sy: i8, center: bool, keep: bool, targets: &
 fn select_or_mask(doc: &mut Document, target: Target, to_mask: bool, new: GrayImage, mode: SelMode) {
     let editable = doc.active_layer().is_some_and(|l| !l.locked);
     if to_mask && target != Target::Pixels && editable {
-        doc.checkpoint("Máscara pela seleção");
+        doc.checkpoint(tr!("Mask from selection", "Máscara pela seleção"));
         let (dw, dh) = (doc.width as i32, doc.height as i32);
         let l = doc.active_layer_mut().unwrap();
         let (lx, ly) = (l.x, l.y);
@@ -1057,7 +1116,7 @@ pub fn apply_selection(doc: &mut Document, mut new: GrayImage, mode: SelMode) {
             };
         }
     }
-    doc.checkpoint("Selecionar");
+    doc.checkpoint(tr!("Select", "Selecionar"));
     doc.selection = Selection::from_mask(new);
 }
 
@@ -1069,24 +1128,26 @@ fn sync_transform(doc: &mut Document, ed: &mut Editor) {
         }
         return;
     }
-    let active = doc.active_layer().filter(|l| !l.locked).map(|l| (l.id, l.rect()));
+    let active = doc.active_layer().filter(|l| !l.locked).map(|l| (l.id, l.placement()));
     match (&ed.transform, active) {
-        (Some(t), Some((id, r))) if t.layer_id == id => {
+        (Some(t), Some((id, pl))) if t.layer_id == id => {
             // The layer was moved some other way (panel, undo…): follow it.
-            if !t.changed() && Placement::from_rect(r) != t.start {
-                ed.transform = Some(TransformState::new(id, Placement::from_rect(r)));
+            if !t.changed() && pl != t.start {
+                ed.transform = Some(TransformState::new(id, pl));
             }
         }
         (_, active) => {
             if ed.transform.is_some() {
                 commit_transform(doc, ed);
             }
-            ed.transform = active.map(|(id, r)| TransformState::new(id, Placement::from_rect(r)));
+            ed.transform = active.map(|(id, pl)| TransformState::new(id, pl));
         }
     }
 }
 
-/// Applies the pending transform to the layer pixels (and its masks).
+/// Applies the pending transform to the layer pixels (and its masks). The result keeps a
+/// [`Frame`]: the next transform opens at the same angle and starts from the original pixels.
+/// Shapes are drawn again at the new size and text at the new font size, so both stay editable.
 pub fn commit_transform(doc: &mut Document, ed: &mut Editor) {
     let Some(t) = ed.transform.take() else { return };
     if !t.changed() {
@@ -1096,55 +1157,66 @@ pub fn commit_transform(doc: &mut Document, ed: &mut Editor) {
         return;
     }
     let Some(i) = doc.layers.iter().position(|l| l.id == t.layer_id) else { return };
-    doc.checkpoint("Transformar");
+    doc.checkpoint(tr!("Transform", "Transformar"));
     let l = &mut doc.layers[i];
-    let place = t.place;
-    // A shape is drawn again at its new size (sharp edges, same border width).
-    if l.shape.is_some() && t.crop == FULL && place.angle.abs() < 1e-4 {
-        let (w, h) = (place.w.round().max(1.0) as u32, place.h.round().max(1.0) as u32);
-        l.redraw_shape(w, h);
-        l.x = (place.cx - w as f32 / 2.0).round() as i32;
-        l.y = (place.cy - h as f32 / 2.0).round() as i32;
-        if ed.tool == Tool::Transform {
-            ed.transform = Some(TransformState::new(l.id, Placement::from_rect(l.rect())));
-        }
-        return;
-    }
-    // Rotated or cropped: from now on it is an ordinary image.
-    l.shape = None;
-    if t.crop == FULL {
-        let (img, x, y) = transform::render_rgba(&l.image, &place);
-        l.map_all(|_| img.clone(), |m| transform::render_gray(m, &place));
-        l.x = x;
-        l.y = y;
+    let mut place = t.place;
+    let keep_frame = !l.has_adjustment_masks();
+    let (base, base_mask) = match l.frame() {
+        Some(f) => (f.source.clone(), f.mask.clone()),
+        None => (l.image.clone(), l.mask.clone()),
+    };
+    let vector = l.is_vector();
+    let crop = if vector { FULL } else { t.crop };
+    let src: Arc<RgbaImage> = if let Some(st) = l.shape {
+        Arc::new(paint::render_shape(place.w.round().max(1.0) as u32, place.h.round().max(1.0) as u32, &st))
+    } else if let Some(text) = &mut l.text {
+        // The vertical scale goes into the font size; only the width ratio stays a stretch.
+        let k = (place.h / t.start.h.max(1e-3)).max(1e-3);
+        let sy0 = t.start.h / base.height().max(1) as f32;
+        let sx0 = t.start.w / base.width().max(1) as f32;
+        text.size *= k * sy0;
+        text.tracking *= k * sy0;
+        let (img, off) = crate::text::render(text);
+        text.offset = off;
+        let sx = sx0 * (place.w / t.start.w.max(1e-3)) / (k * sy0);
+        place.w = img.width() as f32 * sx;
+        place.h = img.height() as f32;
+        Arc::new(img)
+    } else if crop == FULL {
+        base
     } else {
-        // Crop mode: scale the pixels to their own size, cut / pad them to the box, then rotate.
-        let (bw, bh) = (place.w.round().max(1.0) as u32, place.h.round().max(1.0) as u32);
-        let c = t.crop;
-        let (cw, ch) = (((c[2] - c[0]) * place.w).round().max(1.0) as u32, ((c[3] - c[1]) * place.h).round().max(1.0) as u32);
-        let (ox, oy) = ((c[0] * place.w).round() as i64, (c[1] * place.h).round() as i64);
-        let fit_rgba = |img: &RgbaImage| {
-            let s = if img.dimensions() == (cw, ch) { img.clone() } else { imageops::resize(img, cw, ch, imageops::FilterType::CatmullRom) };
-            let mut out = RgbaImage::new(bw, bh);
-            imageops::replace(&mut out, &s, ox, oy);
-            out
-        };
-        let fit_gray = |img: &GrayImage| {
-            let s = if img.dimensions() == (cw, ch) { img.clone() } else { imageops::resize(img, cw, ch, imageops::FilterType::CatmullRom) };
-            let mut out = GrayImage::new(bw, bh);
-            imageops::replace(&mut out, &s, ox, oy);
-            out
-        };
-        let (img, x, y) = transform::render_rgba(&fit_rgba(&l.image), &place);
-        l.map_all(|_| img.clone(), |m| transform::render_gray(&fit_gray(m), &place));
-        l.x = x;
-        l.y = y;
+        // Crop mode: scale the pixels to their own size, cut / pad them to the box.
+        Arc::new(fit_to_box(&base, &place, crop))
+    };
+    let mask_src = base_mask.map(|m| if crop == FULL { m } else { Arc::new(fit_to_box(&m, &place, crop)) });
+    let (img, x, y) = transform::render_rgba(&src, &place);
+    l.image = Arc::new(img);
+    l.mask = mask_src.as_ref().map(|m| Arc::new(transform::render_gray(m, &place)));
+    for a in &mut l.adjustments {
+        if let Some(m) = &a.mask {
+            let m = if crop == FULL { (**m).clone() } else { fit_to_box(&**m, &place, crop) };
+            a.mask = Some(Arc::new(transform::render_gray(&m, &place)));
+        }
     }
-    let l = &mut doc.layers[i];
+    l.x = x;
+    l.y = y;
+    l.frame = keep_frame.then_some(Frame { source: src, mask: mask_src, w: place.w, h: place.h, angle: place.angle });
+    l.touch();
     if ed.tool == Tool::Transform {
         // Keep the box on the result so the user can keep adjusting.
-        ed.transform = Some(TransformState::new(l.id, Placement::from_rect(l.rect())));
+        ed.transform = Some(TransformState::new(l.id, l.placement()));
     }
+}
+
+/// Crop mode: the pixels scaled to their own part of the box, cut or padded to the whole box.
+fn fit_to_box<P: image::Pixel<Subpixel = u8> + 'static>(img: &image::ImageBuffer<P, Vec<u8>>, place: &Placement, c: [f32; 4]) -> image::ImageBuffer<P, Vec<u8>> {
+    let (bw, bh) = (place.w.round().max(1.0) as u32, place.h.round().max(1.0) as u32);
+    let (cw, ch) = (((c[2] - c[0]) * place.w).round().max(1.0) as u32, ((c[3] - c[1]) * place.h).round().max(1.0) as u32);
+    let (ox, oy) = ((c[0] * place.w).round() as i64, (c[1] * place.h).round() as i64);
+    let s = if img.dimensions() == (cw, ch) { img.clone() } else { imageops::resize(img, cw, ch, imageops::FilterType::CatmullRom) };
+    let mut out = image::ImageBuffer::new(bw, bh);
+    imageops::replace(&mut out, &s, ox, oy);
+    out
 }
 
 /// Throws the pending transform away.
@@ -1366,7 +1438,7 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
                     if dx.abs() > dy.abs() { dy = 0 } else { dx = 0 }
                 }
                 if (dx != 0 || dy != 0) && !*checkpointed && !layers.is_empty() {
-                    doc.checkpoint("Mover camada");
+                    doc.checkpoint(tr!("Move layer", "Mover camada"));
                     *checkpointed = true;
                 }
                 if !layers.is_empty() {
@@ -1444,7 +1516,7 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
                     if let Some(i) = switch {
                         commit_transform(doc, ed);
                         doc.select_layer(i, false);
-                        let pl = Placement::from_rect(doc.layers[i].rect());
+                        let pl = doc.layers[i].placement();
                         ed.transform = Some(TransformState::new(doc.layers[i].id, pl));
                         ed.drag = Some(Drag::Transform { handle: Handle::Move, grab: p, start: pl, crop: FULL });
                     } else if let Some(h) = handle {
@@ -1499,7 +1571,7 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
             if pressed && ed.drag.is_none()
                 && let Some(p) = origin
                     && doc.active_layer().is_some_and(|l| !l.locked) {
-                        doc.checkpoint(if ed.target != Target::Pixels { "Pintar máscara" } else if erase { "Apagar" } else { "Pintar" });
+                        doc.checkpoint(if ed.target != Target::Pixels { tr!("Paint mask", "Pintar máscara") } else if erase { tr!("Erase", "Apagar") } else { tr!("Paint", "Pintar") });
                         stroke(doc, ed.target, &brush, settings.primary, erase, &[(p.x, p.y)]);
                         ed.drag = Some(Drag::Paint { last: (p.x, p.y) });
                     }
@@ -1522,7 +1594,7 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
                     if let Some(l) = doc.active_layer().filter(|l| !l.locked) {
                         let (lx, ly) = ((p.x.floor() as i32) - l.x, (p.y.floor() as i32) - l.y);
                         if lx >= 0 && ly >= 0 && (lx as u32) < l.width() && (ly as u32) < l.height() {
-                            doc.checkpoint("Balde de tinta");
+                            doc.checkpoint(tr!("Paint bucket", "Balde de tinta"));
                             let l = doc.active_layer_mut().unwrap();
                             let w = layer_weight(&sel, l.x, l.y);
                             if target == Target::Pixels {
@@ -1573,7 +1645,7 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
                                 select_or_mask(doc, ed.target, settings.sel_to_mask, m, mode);
                             }
                         } else if resp.clicked_by(egui::PointerButton::Primary) && doc.selection.is_some() {
-                            doc.checkpoint("Desmarcar");
+                            doc.checkpoint(tr!("Deselect", "Desmarcar"));
                             doc.selection = None;
                         }
                     }
@@ -1601,7 +1673,7 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
                                 select_or_mask(doc, ed.target, settings.sel_to_mask, m, ed.lasso_mode);
                             }
                         } else if resp.clicked_by(egui::PointerButton::Primary) && doc.selection.is_some() {
-                            doc.checkpoint("Desmarcar");
+                            doc.checkpoint(tr!("Deselect", "Desmarcar"));
                             doc.selection = None;
                         }
                     }
@@ -1683,6 +1755,24 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
                 }
         }
 
+        Tool::Text => {
+            if resp.clicked_by(egui::PointerButton::Primary)
+                && let Some(p) = pointer
+            {
+                // A click on a text layer edits it; anywhere else starts a new text.
+                let (px, py) = (p.x.floor() as i32, p.y.floor() as i32);
+                let hit = doc.layers.iter().rposition(|l| {
+                    let r = l.rect();
+                    l.visible && l.text.is_some() && px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h
+                });
+                match hit {
+                    Some(i) => doc.select_layer(i, false),
+                    None => add_text_layer(doc, &settings, p),
+                }
+                ed.focus_text = true;
+            }
+        }
+
         Tool::Hand => {}
     }
 }
@@ -1700,7 +1790,7 @@ fn apply_gradient(doc: &mut Document, target: Target, s: &Settings, a: Pos2, b: 
         return;
     }
     let sel = doc.selection.clone();
-    doc.checkpoint("Degradê");
+    doc.checkpoint(tr!("Gradient", "Degradê"));
     let l = doc.active_layer_mut().unwrap();
     let (lx, ly) = (l.x as f32, l.y as f32);
     let w = layer_weight(&sel, l.x, l.y);
@@ -1719,11 +1809,26 @@ fn apply_gradient(doc: &mut Document, target: Target, s: &Settings, a: Pos2, b: 
 fn add_shape_layer(doc: &mut Document, s: &Settings, r: IRect) {
     let Some(st) = s.shape_style() else { return };
     let img = paint::render_shape(r.w as u32, r.h as u32, &st);
-    doc.checkpoint("Forma");
-    let mut l = Layer::new(doc.next_layer_name("Forma"), img);
+    doc.checkpoint(tr!("Shape", "Forma"));
+    let mut l = Layer::new(doc.next_layer_name(tr!("Shape", "Forma")), img);
     l.x = r.x;
     l.y = r.y;
     l.shape = Some(st);
+    doc.add_layer(l);
+    doc.selected.clear();
+}
+
+/// A new text layer whose first baseline starts at `p`.
+fn add_text_layer(doc: &mut Document, s: &Settings, p: Pos2) {
+    let mut t = s.text.clone();
+    t.content = tr!("Text", "Texto").to_owned();
+    let (img, off) = crate::text::render(&t);
+    t.offset = off;
+    doc.checkpoint(tr!("Text", "Texto"));
+    let mut l = Layer::new(doc.next_layer_name(tr!("Text", "Texto")), img);
+    l.x = p.x.round() as i32 - off.0;
+    l.y = p.y.round() as i32 - off.1;
+    l.text = Some(t);
     doc.add_layer(l);
     doc.selected.clear();
 }
@@ -1744,7 +1849,7 @@ fn lift_selection(doc: &mut Document) -> Option<Floating> {
         *p = image::Rgba(px);
     }
     let id = l.id;
-    doc.checkpoint("Mover seleção");
+    doc.checkpoint(tr!("Move selection", "Mover seleção"));
     crate::app::clear_selection_pixels(doc);
     Some(Floating { layer_id: id, img, x: r.x, y: r.y, dx: 0, dy: 0, tex: None })
 }
@@ -1875,6 +1980,64 @@ mod tests {
         let to = Placement { cx: 30.0, cy: 50.0, w: 60.0, h: 100.0, angle: 0.0 };
         let c = recrop(FULL, &from, &to);
         assert!((c[0] - 0.0).abs() < 1e-5 && (c[2] - 100.0 / 60.0).abs() < 1e-5, "{c:?}");
+    }
+
+    #[test]
+    fn rotated_layer_reopens_rotated_and_shape_stays_editable() {
+        let mut doc = Document::new("t", 200, 200);
+        let st = paint::ShapeStyle { ellipse: false, radius: 0.0, fill: Some(([255, 0, 0, 255], [0, 0, 255, 255])), stroke: None, angle: 90.0, radial: false };
+        let mut l = Layer::new("s", paint::render_shape(60, 40, &st));
+        l.x = 70;
+        l.y = 80;
+        l.shape = Some(st);
+        doc.add_layer(l);
+        let id = doc.layers[doc.active].id;
+        let mut ed = Editor::new(Settings::default());
+        ed.tool = Tool::Transform;
+        let from = doc.layers[doc.active].placement();
+        let to = Placement { w: 120.0, angle: 0.5, ..from };
+        ed.transform = Some(TransformState { layer_id: id, start: from, place: to, crop: FULL });
+        commit_transform(&mut doc, &mut ed);
+        let l = &doc.layers[doc.active];
+        assert!(l.shape.is_some(), "still a shape");
+        let p = l.placement();
+        assert!((p.angle - 0.5).abs() < 1e-5 && (p.w - 120.0).abs() < 1e-3 && (p.h - 40.0).abs() < 1e-3, "{p:?}");
+        assert_eq!(ed.transform.as_ref().map(|t| t.place.angle), Some(0.5));
+        // Editing the style redraws it at the same size and angle.
+        let l = &mut doc.layers[doc.active];
+        l.shape = Some(paint::ShapeStyle { radial: true, ..st });
+        l.refresh();
+        let p = doc.layers[doc.active].placement();
+        assert!((p.angle - 0.5).abs() < 1e-5 && (p.w - 120.0).abs() < 1e-3, "{p:?}");
+        // Painting turns it into plain pixels with a straight box.
+        doc.layers[doc.active].image_mut();
+        assert_eq!(doc.layers[doc.active].placement().angle, 0.0);
+    }
+
+    #[test]
+    fn selection_outline_is_one_closed_line() {
+        let m = GrayImage::from_fn(10, 10, |x, y| image::Luma([if (2..6).contains(&x) && (3..8).contains(&y) { 255 } else { 0 }]));
+        let lines = chain_edges(selection_edges(&m, IRect::new(0, 0, 10, 10)));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].first(), lines[0].last());
+    }
+
+    #[test]
+    fn text_keeps_its_baseline_when_edited() {
+        let mut doc = Document::new("t", 400, 200);
+        let mut s = Settings::default();
+        s.text.size = 32.0;
+        add_text_layer(&mut doc, &s, pos2(50.0, 100.0));
+        let l = &doc.layers[doc.active];
+        let t = l.text.clone().unwrap();
+        assert_eq!((l.x + t.offset.0, l.y + t.offset.1), (50, 100));
+        let l = &mut doc.layers[doc.active];
+        l.text.as_mut().unwrap().content = "Longer text\nand a second line".into();
+        l.refresh();
+        let l = &doc.layers[doc.active];
+        let t = l.text.as_ref().unwrap();
+        assert_eq!((l.x + t.offset.0, l.y + t.offset.1), (50, 100));
+        assert!(l.height() > 32);
     }
 
     #[test]

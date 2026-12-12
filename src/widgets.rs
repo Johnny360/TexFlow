@@ -40,9 +40,39 @@ fn slider_impl(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive<f32
             [num_w, ui.spacing().interact_size.y],
             egui::DragValue::new(value).range(lo..=hi).speed(speed).fixed_decimals(dec).suffix(suffix),
         );
-        bar.on_hover_text("Segure Shift para ajuste fino") | num
+        bar.on_hover_text(tr!("Hold Shift for fine adjustment", "Segure Shift para ajuste fino")) | num
     })
     .inner
+}
+
+/// A number field whose width does not depend on its value. `widest` is the longest text it can
+/// show (like "16384 px"): dragging the value never moves or resizes what is around it.
+pub fn num(ui: &mut Ui, dv: egui::DragValue, widest: &str) -> Response {
+    let style = ui.style().override_text_style.clone().unwrap_or(egui::TextStyle::Button);
+    let font = style.resolve(ui.style());
+    let w = ui.painter().layout_no_wrap(widest.to_owned(), font, Color32::WHITE).size().x + ui.spacing().button_padding.x * 2.0 + 6.0;
+    let h = ui.spacing().interact_size.y;
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.x = w;
+        ui.add_sized([w, h], dv)
+    })
+    .inner
+}
+
+/// The gradient tool icon: bars that get thinner from top to bottom (a fade drawn as lines).
+/// `size` is the height of the icon, like the font size of the other icons.
+pub fn gradient_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+    let w = size * 0.82;
+    // Whole pixels, so each bar is clearly thinner than the one above it.
+    let heights = [0.28f32, 0.17, 0.1, 0.05].map(|t| (t * size).round().max(1.0));
+    let gap = (size * 0.16).round().max(2.0);
+    let total = heights.iter().sum::<f32>() + gap * (heights.len() - 1) as f32;
+    let mut y = (center.y - total / 2.0).round();
+    let x = (center.x - w / 2.0).round();
+    for h in heights {
+        painter.rect_filled(Rect::from_min_size(egui::pos2(x, y), egui::vec2(w.round(), h)), 0.0, color);
+        y += h + gap;
+    }
 }
 
 /// Slider with a fixed-width number box (see [`slider_impl`]).
@@ -219,7 +249,7 @@ pub fn color_picker(ui: &mut Ui, c: &mut [u8; 4]) -> bool {
                 (h, s, v) = hsv;
             }
         ui.data_mut(|d| d.insert_temp(hex_id, hex));
-        if ui.add(egui::Button::new(egui::RichText::new(egui_phosphor::regular::COPY).size(13.0)).frame(false)).on_hover_text("Copiar o código hex").clicked() {
+        if ui.add(egui::Button::new(egui::RichText::new(egui_phosphor::regular::COPY).size(13.0)).frame(false)).on_hover_text(tr!("Copy hex code", "Copiar o código hex")).clicked() {
             ui.ctx().copy_text(hex_of(*c));
         }
     });

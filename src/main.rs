@@ -1,6 +1,9 @@
 // Hide the console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// First, so that `tr!` can be used by every module below.
+#[macro_use]
+mod i18n;
 mod app;
 mod canvas;
 mod dialogs;
@@ -8,6 +11,8 @@ mod doc;
 mod io;
 mod ops;
 mod panels;
+mod psd_text;
+mod text;
 mod theme;
 mod widgets;
 

@@ -114,32 +114,32 @@ impl BlendMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            BlendMode::Normal => "Normal",
-            BlendMode::Multiply => "Multiplicar",
-            BlendMode::Screen => "Tela (clarear)",
-            BlendMode::Overlay => "Sobrepor",
-            BlendMode::SoftLight => "Luz suave",
-            BlendMode::Add => "Adição",
-            BlendMode::Subtract => "Subtração",
-            BlendMode::Darken => "Escurecer",
-            BlendMode::Lighten => "Clarear",
-            BlendMode::Difference => "Diferença",
+            BlendMode::Normal => tr!("Normal", "Normal"),
+            BlendMode::Multiply => tr!("Multiply", "Multiplicar"),
+            BlendMode::Screen => tr!("Screen", "Tela (clarear)"),
+            BlendMode::Overlay => tr!("Overlay", "Sobrepor"),
+            BlendMode::SoftLight => tr!("Soft light", "Luz suave"),
+            BlendMode::Add => tr!("Add", "Adição"),
+            BlendMode::Subtract => tr!("Subtract", "Subtração"),
+            BlendMode::Darken => tr!("Darken", "Escurecer"),
+            BlendMode::Lighten => tr!("Lighten", "Clarear"),
+            BlendMode::Difference => tr!("Difference", "Diferença"),
         }
     }
 
     /// Short name for the layer row.
     pub fn short(self) -> &'static str {
         match self {
-            BlendMode::Normal => "Normal",
-            BlendMode::Multiply => "Multipl.",
-            BlendMode::Screen => "Tela",
-            BlendMode::Overlay => "Sobrepor",
-            BlendMode::SoftLight => "Luz suave",
-            BlendMode::Add => "Adição",
-            BlendMode::Subtract => "Subtr.",
-            BlendMode::Darken => "Escurecer",
-            BlendMode::Lighten => "Clarear",
-            BlendMode::Difference => "Diferença",
+            BlendMode::Normal => tr!("Normal", "Normal"),
+            BlendMode::Multiply => tr!("Multiply", "Multipl."),
+            BlendMode::Screen => tr!("Screen", "Tela"),
+            BlendMode::Overlay => tr!("Overlay", "Sobrepor"),
+            BlendMode::SoftLight => tr!("Soft light", "Luz suave"),
+            BlendMode::Add => tr!("Add", "Adição"),
+            BlendMode::Subtract => tr!("Subtract", "Subtr."),
+            BlendMode::Darken => tr!("Darken", "Escurecer"),
+            BlendMode::Lighten => tr!("Lighten", "Clarear"),
+            BlendMode::Difference => tr!("Difference", "Diferença"),
         }
     }
 
@@ -172,6 +172,19 @@ pub enum Target {
     AdjustmentMask(u64),
 }
 
+/// The unrotated pixels a transformed layer was drawn from, and the box they fill. With it the
+/// transform box opens again at the same angle, and later transforms start from the original
+/// pixels instead of resampling the result again.
+#[derive(Clone)]
+pub struct Frame {
+    pub source: Arc<RgbaImage>,
+    pub mask: Option<Arc<GrayImage>>,
+    /// Size and angle of the box; its centre is the centre of the layer.
+    pub w: f32,
+    pub h: f32,
+    pub angle: f32,
+}
+
 #[derive(Clone)]
 pub struct Layer {
     pub id: u64,
@@ -193,6 +206,10 @@ pub struct Layer {
     /// Set on layers made with the shape tool: the shape is redrawn from this when it is edited
     /// or resized. Painting on the pixels turns the layer into a plain image.
     pub shape: Option<crate::ops::paint::ShapeStyle>,
+    /// Set on text layers: the text is drawn again from this whenever it changes.
+    pub text: Option<crate::text::TextData>,
+    /// What the pixels were drawn from by the last transform (see [`Frame`]).
+    pub frame: Option<Frame>,
     /// Changes whenever the pixels, masks or adjustments change (see [`Layer::touch`]).
     pub rev: u64,
     /// Changes on every partial change while painting (see [`Layer::mark_dirty`]).
@@ -217,6 +234,8 @@ impl Layer {
             opacity: 1.0,
             blend: BlendMode::Normal,
             shape: None,
+            text: None,
+            frame: None,
             rev: next_id(),
             generation: 0,
             dirty: None,
@@ -254,21 +273,95 @@ impl Layer {
 
     pub fn image_mut(&mut self) -> &mut RgbaImage {
         self.shape = None;
+        self.text = None;
+        self.frame = None;
         Arc::make_mut(&mut self.image)
     }
 
     /// Redraws a shape layer at `w`×`h` from its style (nothing for other layers).
-    pub fn redraw_shape(&mut self, w: u32, h: u32) {
-        let Some(st) = self.shape else { return };
-        let (w, h) = (w.max(1), h.max(1));
-        self.image = Arc::new(crate::ops::paint::render_shape(w, h, &st));
-        let resize = |m: &GrayImage| image::imageops::resize(m, w, h, image::imageops::FilterType::Triangle);
-        if let Some(m) = &self.mask {
-            self.mask = Some(Arc::new(resize(m)));
+    /// Adjustment masks follow the pixels only one transform at a time: with them the layer
+    /// keeps no [`Frame`].
+    pub fn has_adjustment_masks(&self) -> bool {
+        self.adjustments.iter().any(|a| a.mask.is_some())
+    }
+
+    /// The frame, when it still describes the pixels.
+    pub fn frame(&self) -> Option<&Frame> {
+        self.frame.as_ref().filter(|_| !self.has_adjustment_masks())
+    }
+
+    /// Box of the transform tool for this layer: rotated when the layer was rotated before.
+    pub fn placement(&self) -> crate::ops::transform::Placement {
+        let r = self.rect();
+        match self.frame() {
+            Some(f) => crate::ops::transform::Placement { cx: r.x as f32 + r.w as f32 / 2.0, cy: r.y as f32 + r.h as f32 / 2.0, w: f.w, h: f.h, angle: f.angle },
+            None => crate::ops::transform::Placement::from_rect(r),
         }
-        for a in &mut self.adjustments {
-            if let Some(m) = &a.mask {
-                a.mask = Some(Arc::new(resize(m)));
+    }
+
+    /// True for layers drawn from data (shapes and text), which stay editable.
+    pub fn is_vector(&self) -> bool {
+        self.shape.is_some() || self.text.is_some()
+    }
+
+    /// Draws a shape or text layer again from its data, keeping its place, size and angle.
+    pub fn refresh(&mut self) {
+        use crate::ops::transform::{Placement, render_gray, render_rgba};
+        let r = self.rect();
+        let (cx, cy) = (r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0);
+        let frame = self.frame().cloned();
+        let src = if let Some(st) = self.shape {
+            let (w, h) = frame.as_ref().map_or((self.width(), self.height()), |f| (f.w.round().max(1.0) as u32, f.h.round().max(1.0) as u32));
+            crate::ops::paint::render_shape(w.max(1), h.max(1), &st)
+        } else if let Some(t) = &mut self.text {
+            let (img, off) = crate::text::render(t);
+            if frame.is_none() {
+                // Keep the anchor (start of the first baseline) where it was.
+                let (ax, ay) = (self.x + t.offset.0, self.y + t.offset.1);
+                t.offset = off;
+                self.x = ax - off.0;
+                self.y = ay - off.1;
+            } else {
+                t.offset = off;
+            }
+            img
+        } else {
+            return;
+        };
+        match frame {
+            Some(f) => {
+                // Same scale as before for text (its box follows the new text size).
+                let (w, h) = if self.text.is_some() {
+                    let (sx, sy) = (f.w / f.source.width().max(1) as f32, f.h / f.source.height().max(1) as f32);
+                    (src.width() as f32 * sx, src.height() as f32 * sy)
+                } else {
+                    (f.w, f.h)
+                };
+                let place = Placement { cx, cy, w, h, angle: f.angle };
+                let (img, x, y) = render_rgba(&src, &place);
+                self.image = Arc::new(img);
+                self.mask = f.mask.as_ref().map(|m| Arc::new(render_gray(m, &place)));
+                self.x = x;
+                self.y = y;
+                self.frame = Some(Frame { source: Arc::new(src), mask: f.mask, w, h, angle: f.angle });
+            }
+            None => {
+                let (w, h) = src.dimensions();
+                if self.shape.is_some() {
+                    // A resized shape keeps its centre.
+                    self.x = (cx - w as f32 / 2.0).round() as i32;
+                    self.y = (cy - h as f32 / 2.0).round() as i32;
+                }
+                self.image = Arc::new(src);
+                let resize = |m: &GrayImage| image::imageops::resize(m, w, h, image::imageops::FilterType::Triangle);
+                if let Some(m) = &self.mask {
+                    self.mask = Some(Arc::new(resize(m)));
+                }
+                for a in &mut self.adjustments {
+                    if let Some(m) = &a.mask {
+                        a.mask = Some(Arc::new(resize(m)));
+                    }
+                }
             }
         }
         self.touch();
@@ -286,7 +379,11 @@ impl Layer {
         let (w, h) = (self.width(), self.height());
         let slot = match t {
             Target::Pixels => return None,
-            Target::LayerMask => &mut self.mask,
+            Target::LayerMask => {
+                // The painted mask no longer matches the one the frame keeps.
+                self.frame = None;
+                &mut self.mask
+            }
             Target::AdjustmentMask(id) => &mut self.adjustment_mut(id)?.mask,
         };
         Some(Arc::make_mut(slot.get_or_insert_with(|| Arc::new(GrayImage::from_pixel(w, h, Luma([255]))))))
@@ -355,6 +452,9 @@ impl Layer {
 
     /// Applies a function to the pixels and every mask (used by resize, flip, tile…).
     pub fn map_all(&mut self, f_rgba: impl Fn(&RgbaImage) -> RgbaImage, f_gray: impl Fn(&GrayImage) -> GrayImage) {
+        // Flipped or resampled pixels no longer match the text or the transform source.
+        self.text = None;
+        self.frame = None;
         self.image = Arc::new(f_rgba(&self.image));
         if let Some(m) = &self.mask {
             self.mask = Some(Arc::new(f_gray(m)));

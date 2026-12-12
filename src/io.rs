@@ -23,7 +23,7 @@ pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "tga", "bmp", "tif
 pub const EXPORT_EXTENSIONS: &[&str] = &["png", "jpg", "tga", "bmp", "tiff", "webp"];
 
 fn file_stem(path: &Path) -> String {
-    path.file_stem().and_then(|s| s.to_str()).unwrap_or("Sem título").to_owned()
+    path.file_stem().and_then(|s| s.to_str()).unwrap_or(tr!("Untitled", "Sem título")).to_owned()
 }
 
 fn ext(path: &Path) -> String {
@@ -57,21 +57,23 @@ pub fn load_layers(path: &Path) -> Result<Vec<Layer>> {
 
 pub fn load_image(path: &Path) -> Result<RgbaImage> {
     let img = image::ImageReader::open(path)
-        .with_context(|| format!("não foi possível abrir {}", path.display()))?
+        .with_context(|| tr!("could not open {}", "não foi possível abrir {}", path.display()))?
         .with_guessed_format()?
         .decode()
-        .with_context(|| format!("formato não suportado ou arquivo corrompido: {}", path.display()))?;
+        .with_context(|| tr!("unsupported format or corrupted file: {}", "formato não suportado ou arquivo corrompido: {}", path.display()))?;
     Ok(img.to_rgba8())
 }
 
 pub fn load_psd(path: &Path) -> Result<Document> {
     let bytes = std::fs::read(path)?;
-    let psd = psd::Psd::from_bytes(&bytes).map_err(|e| anyhow::anyhow!("PSD inválido: {e}"))?;
+    let psd = psd::Psd::from_bytes(&bytes).map_err(|e| anyhow::anyhow!(tr!("invalid PSD: {e}", "PSD inválido: {e}";)))?;
     let (w, h) = (psd.width(), psd.height());
     let mut doc = Document::new(file_stem(path), w, h);
+    // Text layers: the crate only gives their pixels; the text itself is read separately.
+    let mut texts = crate::psd_text::read(&bytes);
     for l in psd.layers() {
         // The crate returns each layer at full canvas size; crop it to the layer bounds.
-        let full = RgbaImage::from_raw(w, h, l.rgba()).context("camada PSD com tamanho inválido")?;
+        let full = RgbaImage::from_raw(w, h, l.rgba()).context(tr!("PSD layer with an invalid size", "camada PSD com tamanho inválido"))?;
         let x0 = l.layer_left().clamp(0, w as i32);
         let y0 = l.layer_top().clamp(0, h as i32);
         let x1 = l.layer_right().clamp(0, w as i32);
@@ -85,11 +87,17 @@ pub fn load_psd(path: &Path) -> Result<Document> {
         layer.y = y0;
         layer.visible = l.visible();
         layer.opacity = l.opacity() as f32 / 255.0;
+        if let Some(k) = texts.iter().position(|t| t.name == l.name()) {
+            // The pixels stay as Photoshop drew them until the text is edited.
+            let mut t = texts.remove(k);
+            t.text.offset = ((t.anchor.0 - x0 as f32).round() as i32, (t.anchor.1 - y0 as f32).round() as i32);
+            layer.text = Some(t.text);
+        }
         doc.layers.push(layer);
     }
     if doc.layers.is_empty() {
-        let flat = RgbaImage::from_raw(w, h, psd.rgba()).context("PSD sem pixels")?;
-        doc.layers.push(Layer::new("Fundo", flat));
+        let flat = RgbaImage::from_raw(w, h, psd.rgba()).context(tr!("PSD has no pixels", "PSD sem pixels"))?;
+        doc.layers.push(Layer::new(tr!("Background", "Fundo"), flat));
     }
     doc.active = doc.layers.len() - 1;
     Ok(doc)
@@ -106,10 +114,10 @@ pub fn export(img: &RgbaImage, path: &Path, jpeg_quality: u8) -> Result<()> {
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, jpeg_quality).encode_image(&rgb)?;
         }
         "png" | "tga" | "bmp" | "tif" | "tiff" | "webp" | "qoi" => {
-            let fmt = ImageFormat::from_extension(&e).context("formato desconhecido")?;
+            let fmt = ImageFormat::from_extension(&e).context(tr!("unknown format", "formato desconhecido"))?;
             dynimg.save_with_format(path, fmt)?;
         }
-        other => bail!("exportar para .{other} ainda não é suportado"),
+        other => bail!(tr!("exporting to .{other} is not supported yet", "exportar para .{other} ainda não é suportado";)),
     }
     Ok(())
 }
@@ -122,6 +130,15 @@ struct Manifest {
     height: u32,
     active: usize,
     layers: Vec<LayerEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FrameEntry {
+    source: String,
+    mask: Option<String>,
+    w: f32,
+    h: f32,
+    angle: f32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -138,6 +155,11 @@ struct LayerEntry {
     alpha_locked: bool,
     #[serde(default)]
     shape: Option<crate::ops::paint::ShapeStyle>,
+    #[serde(default)]
+    text: Option<crate::text::TextData>,
+    /// Unrotated pixels and box of a transformed layer (see `doc::Frame`).
+    #[serde(default)]
+    frame: Option<FrameEntry>,
     image: String,
     mask: Option<String>,
     #[serde(default)]
@@ -194,7 +216,27 @@ pub fn save_texf(doc: &Document, path: &Path) -> Result<()> {
                 };
                 adjustments.push(AdjustmentEntry { name: a.name.clone(), visible: a.visible, params: a.params, mask });
             }
+            let frame = match l.frame() {
+                Some(f) => {
+                    let source = format!("frames/{i}.png");
+                    zip.start_file(&source, stored)?;
+                    zip.write_all(&png_bytes(&DynamicImage::ImageRgba8((*f.source).clone()))?)?;
+                    let mask = match &f.mask {
+                        Some(m) => {
+                            let name = format!("frames/{i}_mask.png");
+                            zip.start_file(&name, stored)?;
+                            zip.write_all(&png_bytes(&DynamicImage::ImageLuma8((**m).clone()))?)?;
+                            Some(name)
+                        }
+                        None => None,
+                    };
+                    Some(FrameEntry { source, mask, w: f.w, h: f.h, angle: f.angle })
+                }
+                None => None,
+            };
             entries.push(LayerEntry {
+                text: l.text.clone(),
+                frame,
                 adjustments,
                 name: l.name.clone(),
                 x: l.x,
@@ -233,19 +275,19 @@ pub fn save_texf(doc: &Document, path: &Path) -> Result<()> {
 
 pub fn load_texf(path: &Path) -> Result<Document> {
     let file = std::fs::File::open(path)?;
-    let mut zip = zip::ZipArchive::new(file).context("arquivo .texf inválido")?;
+    let mut zip = zip::ZipArchive::new(file).context(tr!("invalid .texf file", "arquivo .texf inválido"))?;
     let mut read = |name: &str| -> Result<Vec<u8>> {
-        let mut f = zip.by_name(name).with_context(|| format!("faltando {name} no .texf"))?;
+        let mut f = zip.by_name(name).with_context(|| tr!("{name} is missing from the .texf", "faltando {name} no .texf";))?;
         let mut v = Vec::new();
         f.read_to_end(&mut v)?;
         Ok(v)
     };
     let manifest: Manifest = serde_json::from_slice(&read("manifest.json")?)?;
     if manifest.format != "texflow" {
-        bail!("não é um projeto TexFlow");
+        bail!(tr!("not a TexFlow project", "não é um projeto TexFlow"));
     }
     if manifest.version > 2 {
-        bail!("projeto criado por uma versão mais nova do TexFlow");
+        bail!(tr!("project made by a newer version of TexFlow", "projeto criado por uma versão mais nova do TexFlow"));
     }
     let mut doc = Document::new(file_stem(path), manifest.width, manifest.height);
     for e in manifest.layers {
@@ -259,6 +301,15 @@ pub fn load_texf(path: &Path) -> Result<Document> {
         l.blend = e.blend;
         l.alpha_locked = e.alpha_locked;
         l.shape = e.shape;
+        l.text = e.text;
+        if let Some(f) = e.frame {
+            let source = image::load_from_memory_with_format(&read(&f.source)?, ImageFormat::Png)?.to_rgba8();
+            let mask = match f.mask {
+                Some(m) => Some(Arc::new(image::load_from_memory_with_format(&read(&m)?, ImageFormat::Png)?.to_luma8())),
+                None => None,
+            };
+            l.frame = Some(crate::doc::Frame { source: Arc::new(source), mask, w: f.w, h: f.h, angle: f.angle });
+        }
         if let Some(m) = e.mask {
             let mask: GrayImage = image::load_from_memory_with_format(&read(&m)?, ImageFormat::Png)?.to_luma8();
             l.mask = Some(Arc::new(mask));

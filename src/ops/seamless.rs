@@ -19,7 +19,7 @@ impl Axis {
         match self {
             Axis::Horizontal => "Horizontal",
             Axis::Vertical => "Vertical",
-            Axis::Both => "Ambos",
+            Axis::Both => tr!("Both", "Ambos"),
         }
     }
     pub fn h(self) -> bool {

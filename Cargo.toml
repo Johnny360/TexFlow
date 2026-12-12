@@ -10,16 +10,19 @@ keywords = ["texture", "image-editor", "gamedev", "atlas", "seamless"]
 categories = ["graphics", "game-development"]
 
 [dependencies]
+ab_glyph = "0.2"
 anyhow = "1"
 eframe = { version = "0.38", features = ["persistence"] }
 egui = "0.38"
 egui-phosphor = "0.15"
+fontdb = "0.24"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "bmp", "tiff", "webp", "dds", "gif", "ico", "hdr", "exr", "qoi", "rayon"] }
 psd = "0.3"
 rayon = "1"
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sys-locale = "0.3"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [profile.release]
