@@ -62,15 +62,17 @@ pub fn num(ui: &mut Ui, dv: egui::DragValue, widest: &str) -> Response {
 /// The gradient tool icon: bars that get thinner from top to bottom (a fade drawn as lines).
 /// `size` is the height of the icon, like the font size of the other icons.
 pub fn gradient_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
-    let w = size * 0.82;
-    // Whole pixels, so each bar is clearly thinner than the one above it.
-    let heights = [0.28f32, 0.17, 0.1, 0.05].map(|t| (t * size).round().max(1.0));
-    let gap = (size * 0.16).round().max(2.0);
+    // Six lines, each a little thinner than the one above (fractional heights are drawn
+    // anti-aliased, so the bottom ones read as hairlines).
+    let k = size / 18.0;
+    let heights = [2.4f32, 1.9, 1.45, 1.05, 0.75, 0.5].map(|h| h * k);
+    let gap = 1.55 * k;
     let total = heights.iter().sum::<f32>() + gap * (heights.len() - 1) as f32;
-    let mut y = (center.y - total / 2.0).round();
-    let x = (center.x - w / 2.0).round();
+    let w = size * 0.78;
+    let mut y = center.y - total / 2.0;
     for h in heights {
-        painter.rect_filled(Rect::from_min_size(egui::pos2(x, y), egui::vec2(w.round(), h)), 0.0, color);
+        let c = if h < 1.0 { color.gamma_multiply(0.55 + 0.45 * h) } else { color };
+        painter.rect_filled(Rect::from_min_size(egui::pos2(center.x - w / 2.0, y), egui::vec2(w, h.max(0.6))), 0.0, c);
         y += h + gap;
     }
 }

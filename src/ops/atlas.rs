@@ -2,9 +2,10 @@
 
 use crate::doc::IRect;
 
-/// Packs `sizes` into a `bin_w` x `bin_h` area. Returns the top-left position of each item
-/// (same order as `sizes`), or `None` if they do not fit.
-pub fn pack(sizes: &[(u32, u32)], bin_w: u32, bin_h: u32, padding: u32) -> Option<Vec<(i32, i32)>> {
+/// Packs `sizes` into a `bin_w` x `bin_h` area around the `fixed` rectangles (locked layers,
+/// which stay where they are). Returns the top-left position of each item (same order as
+/// `sizes`), or `None` if they do not fit.
+pub fn pack(sizes: &[(u32, u32)], bin_w: u32, bin_h: u32, padding: u32, fixed: &[IRect]) -> Option<Vec<(i32, i32)>> {
     let mut order: Vec<usize> = (0..sizes.len()).collect();
     // Big items first gives much tighter results.
     order.sort_by_key(|&i| std::cmp::Reverse((sizes[i].0.max(sizes[i].1), sizes[i].0 * sizes[i].1)));
@@ -12,6 +13,9 @@ pub fn pack(sizes: &[(u32, u32)], bin_w: u32, bin_h: u32, padding: u32) -> Optio
     // Padding is added to the right/bottom of every item; the bin grows by the same amount so
     // items can touch the far edges.
     let mut free = vec![IRect::new(0, 0, (bin_w + padding) as i32, (bin_h + padding) as i32)];
+    for f in fixed {
+        split_free(&mut free, &IRect::new(f.x, f.y, f.w + padding as i32, f.h + padding as i32));
+    }
     let mut out = vec![(0, 0); sizes.len()];
     for i in order {
         let w = (sizes[i].0 + padding) as i32;
@@ -70,7 +74,7 @@ fn split_free(free: &mut Vec<IRect>, used: &IRect) {
 
 /// Packs into the smallest bin that fits, starting from `min_w` x `min_h`.
 /// Returns (width, height, positions).
-pub fn pack_auto(sizes: &[(u32, u32)], padding: u32, min_w: u32, min_h: u32, power_of_two: bool) -> (u32, u32, Vec<(i32, i32)>) {
+pub fn pack_auto(sizes: &[(u32, u32)], padding: u32, min_w: u32, min_h: u32, power_of_two: bool, fixed: &[IRect]) -> (u32, u32, Vec<(i32, i32)>) {
     let round = |v: u32| if power_of_two { v.max(1).next_power_of_two() } else { v.max(1) };
     let area: u64 = sizes.iter().map(|&(w, h)| (w + padding) as u64 * (h + padding) as u64).sum();
     let max_w = sizes.iter().map(|s| s.0).max().unwrap_or(1);
@@ -79,7 +83,7 @@ pub fn pack_auto(sizes: &[(u32, u32)], padding: u32, min_w: u32, min_h: u32, pow
     let mut w = round(min_w.max(max_w).max(side.min(max_w.max(side))));
     let mut h = round(min_h.max(max_h));
     for step in 0..64 {
-        if let Some(pos) = pack(sizes, w, h, padding) {
+        if let Some(pos) = pack(sizes, w, h, padding, fixed) {
             return (w, h, pos);
         }
         // Grow the smaller side so the atlas stays close to square.
@@ -90,10 +94,12 @@ pub fn pack_auto(sizes: &[(u32, u32)], padding: u32, min_w: u32, min_h: u32, pow
             w = grow(w);
         }
     }
-    // Fallback: a single row.
+    // Fallback: a single row (below the fixed ones).
+    let y0 = fixed.iter().map(|f| f.bottom() + padding as i32).max().unwrap_or(0).max(0);
     let mut x = 0;
-    let pos = sizes.iter().map(|s| { let p = (x, 0); x += (s.0 + padding) as i32; p }).collect();
-    (x as u32, max_h, pos)
+    let pos = sizes.iter().map(|s| { let p = (x, y0); x += (s.0 + padding) as i32; p }).collect();
+    let right = fixed.iter().map(|f| f.right()).max().unwrap_or(0).max(x) as u32;
+    (right, max_h + y0 as u32, pos)
 }
 
 /// A snap guide line to show while dragging.
@@ -181,7 +187,7 @@ mod tests {
     #[test]
     fn packs_without_overlap() {
         let sizes = [(64, 64), (32, 64), (64, 32), (32, 32), (16, 16), (100, 20)];
-        let (w, h, pos) = pack_auto(&sizes, 2, 0, 0, true);
+        let (w, h, pos) = pack_auto(&sizes, 2, 0, 0, true, &[]);
         let rects: Vec<IRect> = sizes.iter().zip(&pos).map(|(s, p)| IRect::new(p.0, p.1, s.0 as i32, s.1 as i32)).collect();
         for (i, a) in rects.iter().enumerate() {
             assert!(a.x >= 0 && a.y >= 0 && a.right() <= w as i32 && a.bottom() <= h as i32, "{a:?} outside {w}x{h}");
@@ -208,5 +214,16 @@ mod tests {
         assert_eq!((r.x, r.y), (50, 0));
         assert_eq!(blockers, vec![0]);
         assert!(aligned_edges(r, &[wall]).iter().any(|g| g.vertical && g.pos == 100));
+    }
+
+    #[test]
+    fn packing_keeps_clear_of_fixed_rects() {
+        let fixed = [IRect::new(0, 0, 64, 64)];
+        let sizes = [(32, 32), (32, 32), (64, 32)];
+        let pos = pack(&sizes, 128, 128, 0, &fixed).unwrap();
+        for (p, s) in pos.iter().zip(sizes) {
+            let r = IRect::new(p.0, p.1, s.0 as i32, s.1 as i32);
+            assert!(!r.intersects(&fixed[0]), "{r:?}");
+        }
     }
 }

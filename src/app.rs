@@ -269,6 +269,8 @@ pub struct Settings {
     pub shape_grad_radial: bool,
     /// Style of new text (the content is not used).
     pub text: crate::text::TextData,
+    /// Ask before painting turns a shape or text layer into plain pixels.
+    pub warn_rasterize: bool,
     /// Hide what lies outside the canvas (layers sticking out).
     pub clip_outside: bool,
     /// Small preview of the final texture in a corner of the canvas.
@@ -324,6 +326,7 @@ impl Default for Settings {
             shape_grad_angle: 0.0,
             shape_grad_radial: false,
             text: Default::default(),
+            warn_rasterize: true,
             clip_outside: false,
             show_preview: false,
             preview_tiled: true,
@@ -440,6 +443,10 @@ pub struct Editor {
     pub text_synced: Option<u64>,
     /// Put the keyboard in the text editor (a text was just made or clicked).
     pub focus_text: bool,
+    /// Text being typed on the canvas (Text tool).
+    pub text_caret: Option<canvas::TextCaret>,
+    /// A paint tool was used on this shape / text layer: ask before turning it into pixels.
+    pub rasterize_prompt: Option<u64>,
 }
 
 impl Editor {
@@ -468,6 +475,8 @@ impl Editor {
             shape_synced: None,
             text_synced: None,
             focus_text: false,
+            rasterize_prompt: None,
+            text_caret: None,
         }
     }
 }
@@ -970,6 +979,10 @@ impl TexFlowApp {
             }
         }
 
+        // Typing into a text on the canvas takes the keys (single-letter tool keys included);
+        // Ctrl shortcuts still go through below.
+        self.type_text(ctx);
+
         // Clipboard events (egui turns Ctrl+C / Ctrl+X / Ctrl+V into these).
         if !ctx.egui_wants_keyboard_input() {
             let events = ctx.input(|i| i.events.clone());
@@ -1105,6 +1118,108 @@ impl TexFlowApp {
                 self.ed.tool = t;
             }
         }
+    }
+
+    /// Keys for the text being typed on the canvas. Returns true when they were taken.
+    fn type_text(&mut self, ctx: &egui::Context) -> bool {
+        use egui::Event;
+        let Some(mut caret) = self.ed.text_caret else { return false };
+        if self.ed.tool != Tool::Text || ctx.egui_wants_keyboard_input() || self.dialog.is_some() {
+            return false;
+        }
+        let gesture = self.ed.gesture;
+        let Some(d) = self.doc_mut() else { return false };
+        let Some(i) = d.layers.iter().position(|l| l.id == caret.layer && l.text.is_some()) else { return false };
+        let t = d.layers[i].text.clone().unwrap();
+        let mut chars: Vec<char> = t.content.chars().collect();
+        caret.pos = caret.pos.min(chars.len());
+        let (mut changed, mut done) = (false, false);
+        // Start / end of the line around the cursor.
+        let line_start = |c: &[char], p: usize| c[..p].iter().rposition(|&ch| ch == '\n').map_or(0, |k| k + 1);
+        let line_end = |c: &[char], p: usize| c[p..].iter().position(|&ch| ch == '\n').map_or(c.len(), |k| p + k);
+        let events = ctx.input(|i| i.events.clone());
+        for e in &events {
+            let mut insert = |s: &str, caret: &mut crate::canvas::TextCaret, chars: &mut Vec<char>| {
+                if caret.all {
+                    chars.clear();
+                    caret.pos = 0;
+                    caret.all = false;
+                }
+                for ch in s.chars().filter(|ch| *ch == '\n' || !ch.is_control()) {
+                    chars.insert(caret.pos, ch);
+                    caret.pos += 1;
+                }
+                changed = true;
+            };
+            match e {
+                Event::Text(s) | Event::Paste(s) => insert(s, &mut caret, &mut chars),
+                Event::Key { key, pressed: true, modifiers, .. } => {
+                    let all = std::mem::take(&mut caret.all);
+                    match key {
+                        Key::Backspace | Key::Delete if all => {
+                            chars.clear();
+                            caret.pos = 0;
+                            changed = true;
+                        }
+                        Key::Backspace if caret.pos > 0 => {
+                            caret.pos -= 1;
+                            chars.remove(caret.pos);
+                            changed = true;
+                        }
+                        Key::Delete if caret.pos < chars.len() => {
+                            chars.remove(caret.pos);
+                            changed = true;
+                        }
+                        Key::Enter if modifiers.command => done = true,
+                        Key::Enter => {
+                            caret.all = all;
+                            insert("\n", &mut caret, &mut chars);
+                        }
+                        Key::Escape => done = true,
+                        Key::ArrowLeft => caret.pos = if all { 0 } else { caret.pos.saturating_sub(1) },
+                        Key::ArrowRight => caret.pos = if all { chars.len() } else { (caret.pos + 1).min(chars.len()) },
+                        Key::Home => caret.pos = line_start(&chars, caret.pos),
+                        Key::End => caret.pos = line_end(&chars, caret.pos),
+                        Key::ArrowUp | Key::ArrowDown => {
+                            // Same column on the line above / below.
+                            let s0 = line_start(&chars, caret.pos);
+                            let col = caret.pos - s0;
+                            if *key == Key::ArrowUp && s0 > 0 {
+                                let prev = line_start(&chars, s0 - 1);
+                                caret.pos = (prev + col).min(s0 - 1);
+                            } else if *key == Key::ArrowDown {
+                                let e0 = line_end(&chars, caret.pos);
+                                if e0 < chars.len() {
+                                    caret.pos = (e0 + 1 + col).min(line_end(&chars, e0 + 1));
+                                }
+                            }
+                        }
+                        Key::A if modifiers.command => caret.all = true,
+                        _ => caret.all = all,
+                    }
+                }
+                _ => {}
+            }
+        }
+        // The keys were for the text: no tool shortcuts, no image paste. Ctrl shortcuts
+        // (undo, save…) still work.
+        ctx.input_mut(|inp| {
+            inp.events.retain(|e| match e {
+                Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut => false,
+                Event::Key { key, modifiers, .. } => modifiers.command && !matches!(key, Key::A | Key::Enter | Key::Backspace | Key::Delete),
+                _ => true,
+            })
+        });
+        if changed {
+            d.checkpoint_merge(tr!("Type text", "Digitar texto"), gesture);
+            let l = &mut d.layers[i];
+            if let Some(t) = &mut l.text {
+                t.content = chars.iter().collect();
+            }
+            l.refresh();
+        }
+        self.ed.text_caret = (!done).then_some(caret);
+        true
     }
 
     pub fn invert_selection(&mut self) {
@@ -1282,7 +1397,7 @@ impl TexFlowApp {
                         self.dialog = self.tab().map(|t| Dialog::atlas(&t.doc));
                     }
                     if ui.button(tr!("{} Repeat / clone (tile)…", "{} Repetir / clonar (tile)…", icon::REPEAT)).clicked() {
-                        self.dialog = self.tab().map(|t| Dialog::repeat(&t.doc));
+                        self.dialog = self.tab().map(|t| Dialog::repeat(&t.doc, self.active));
                     }
                     ui.separator();
                     if ui.button(tr!("{} Image size…", "{} Redimensionar imagem…", icon::CORNERS_OUT)).clicked() {
@@ -1370,6 +1485,7 @@ impl TexFlowApp {
                 ui.menu_button(format!("{} {}", icon::GLOBE, tr!("Language", "Idioma")), |ui| {
                     language_picker(ui, &mut self.ed.settings);
                 });
+                ui.checkbox(&mut self.ed.settings.warn_rasterize, tr!("Warn before painting turns a shape or text into pixels", "Avisar antes de pintar transformar forma ou texto em pixels"));
                 ui.separator();
                 if ui.add_enabled(has_doc, egui::Button::new(tr!("Fit to screen", "Enquadrar")).shortcut_text("Ctrl+0")).clicked()
                     && let Some(t) = self.tab_mut() {
@@ -1596,6 +1712,11 @@ impl eframe::App for TexFlowApp {
             }
         }
 
+        if let Some(id) = self.ed.rasterize_prompt.take()
+            && self.dialog.is_none()
+        {
+            self.dialog = Some(Dialog::Rasterize { layer: id, dont_ask: false });
+        }
         dialogs::show(self, &ctx);
         if self.ed.presets_open {
             let mut open = true;

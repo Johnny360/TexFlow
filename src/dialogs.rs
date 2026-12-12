@@ -138,7 +138,7 @@ fn pack_layouts() -> [PackLayout; 3] {
     ]
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AtlasMode {
     /// Pack as tightly as possible.
     Compact,
@@ -199,6 +199,7 @@ pub struct AtlasState {
     only_selected: bool,
 }
 
+#[derive(Clone, Copy, PartialEq)]
 pub struct RepeatState {
     axis: Axis,
     fill_canvas: bool,
@@ -208,6 +209,59 @@ pub struct RepeatState {
     grow_canvas: bool,
 }
 
+/// The Repeat window: its options, and the layers as they were while the preview is shown.
+pub struct RepeatDialog {
+    st: RepeatState,
+    preview: bool,
+    tab: usize,
+    /// Layers (by id) and canvas size before the preview, and the options it was made with.
+    shown: Option<(Vec<Layer>, (u32, u32), RepeatState)>,
+}
+
+impl RepeatDialog {
+    fn restore(&mut self, doc: &mut Document) {
+        if let Some((layers, (w, h), _)) = self.shown.take() {
+            for l in layers {
+                if let Some(slot) = doc.layers.iter_mut().find(|x| x.id == l.id) {
+                    *slot = l;
+                    slot.touch();
+                }
+            }
+            doc.width = w;
+            doc.height = h;
+        }
+    }
+}
+
+/// Repeats the layers as set in `st` (no undo step: the caller makes it).
+fn apply_repeat(doc: &mut Document, st: &RepeatState) {
+    let idx = if st.only_selected { doc.selected_indices() } else { vec![doc.active] };
+    let (dw, dh) = (doc.width as i32, doc.height as i32);
+    for i in idx {
+        let l = &mut doc.layers[i];
+        if l.locked {
+            continue;
+        }
+        let (w, h) = (l.width(), l.height());
+        // (position, size, phase) per axis.
+        let ((nx, nw, ox), (ny, nh, oy)) = if st.fill_canvas {
+            // Both sides of the layer, left/up included, without moving the original.
+            (
+                if st.axis.h() { transform::fill_span(l.x, w, dw as u32) } else { (l.x, w, 0) },
+                if st.axis.v() { transform::fill_span(l.y, h, dh as u32) } else { (l.y, h, 0) },
+            )
+        } else {
+            ((l.x, if st.axis.h() { w * st.nx } else { w }, 0), (l.y, if st.axis.v() { h * st.ny } else { h }, 0))
+        };
+        l.map_all(|img| transform::tile_from(img, ox, oy, nw, nh), |m| transform::tile_from(m, ox, oy, nw, nh));
+        l.x = nx;
+        l.y = ny;
+    }
+    if !st.fill_canvas && st.grow_canvas {
+        grow_canvas(doc);
+    }
+}
+
 pub enum Dialog {
     NewDoc { name: String, width: u32, height: u32, bg: Background },
     Adjust(Box<AdjustState>),
@@ -215,13 +269,15 @@ pub enum Dialog {
     Seamless(Box<SeamlessState>),
     Pack(Box<PackState>),
     Atlas(AtlasState),
-    Repeat(RepeatState),
+    Repeat(Box<RepeatDialog>),
     /// Save the adjustments of the active layer (or only `only`) as a reusable preset.
     SavePreset { name: String, only: Option<u64> },
     ResizeImage { width: u32, height: u32, keep_ratio: bool, nearest: bool },
     CanvasSize { width: u32, height: u32, center: bool },
     ConfirmClose(usize),
     ConfirmQuit,
+    /// Painting on a shape or text layer turns it into pixels: confirm first.
+    Rasterize { layer: u64, dont_ask: bool },
 }
 
 impl Dialog {
@@ -231,8 +287,9 @@ impl Dialog {
     pub fn atlas(doc: &Document) -> Self {
         Dialog::Atlas(AtlasState { keep_size: true, mode: AtlasMode::Compact, fill: Fill::None, repeats: 0, cols: 0, only_selected: doc.selected_indices().len() > 1 })
     }
-    pub fn repeat(doc: &Document) -> Self {
-        Dialog::Repeat(RepeatState { axis: Axis::Horizontal, fill_canvas: true, nx: 2, ny: 2, only_selected: doc.selected_indices().len() > 1, grow_canvas: true })
+    pub fn repeat(doc: &Document, tab: usize) -> Self {
+        let st = RepeatState { axis: Axis::Horizontal, fill_canvas: true, nx: 2, ny: 2, only_selected: doc.selected_indices().len() > 1, grow_canvas: true };
+        Dialog::Repeat(Box::new(RepeatDialog { st, preview: true, tab, shown: None }))
     }
     pub fn resize_image(doc: &Document) -> Self {
         Dialog::ResizeImage { width: doc.width, height: doc.height, keep_ratio: true, nearest: false }
@@ -260,7 +317,7 @@ impl Dialog {
 
     /// Floating windows leave the canvas usable for zoom and pan; the rest are modal.
     pub fn is_modal(&self) -> bool {
-        !matches!(self, Dialog::Adjust(_) | Dialog::ColorToAlpha(_))
+        !matches!(self, Dialog::Adjust(_) | Dialog::ColorToAlpha(_) | Dialog::Repeat(_))
     }
 }
 
@@ -737,14 +794,19 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
             out == Outcome::Open && !closed
         }
 
-        Dialog::Repeat(st) => {
+        Dialog::Repeat(rd) => {
             let mut out = Outcome::Open;
-            let n_sel = app.tab().map_or(0, |t| t.doc.selected_indices().len());
-            let closed = center_modal(ctx, "repeat", tr!("Repeat / clone", "Repetir / clonar"), icon::REPEAT, |ui| {
-
+            let tab = rd.tab;
+            if app.tabs.get(tab).is_none() {
+                return;
+            }
+            let n_sel = app.tabs[tab].doc.selected_indices().len();
+            // A side window that can be moved away from the image; the preview shows the result.
+            let closed = side_window(ctx, "repeat", tr!("Repeat / clone", "Repetir / clonar"), icon::REPEAT, |ui| {
+                let st = &mut rd.st;
                 egui::Grid::new("repeat").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
                     ui.label(tr!("Direction", "Direção"));
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.selectable_value(&mut st.axis, Axis::Horizontal, tr!("{} Side by side", "{} Ao lado", icon::ARROWS_HORIZONTAL));
                         ui.selectable_value(&mut st.axis, Axis::Vertical, tr!("{} Below", "{} Embaixo", icon::ARROWS_VERTICAL));
                         ui.selectable_value(&mut st.axis, Axis::Both, tr!("{} Both (tile)", "{} Os dois (tile)", icon::GRID_FOUR));
@@ -758,7 +820,7 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
                     ui.vertical(|ui| {
                         ui.radio_value(&mut st.fill_canvas, true, tr!("Until the canvas is filled", "Até preencher a tela"));
                         ui.horizontal(|ui| {
-                            ui.radio_value(&mut st.fill_canvas, false, tr!("Number of copies:", "Número de cópias:"));
+                            ui.radio_value(&mut st.fill_canvas, false, tr!("Copies:", "Cópias:"));
                             ui.add_enabled_ui(!st.fill_canvas, |ui| {
                                 if st.axis.h() {
                                     widgets::num(ui, egui::DragValue::new(&mut st.nx).range(1..=64).prefix("↔ "), "↔ 64");
@@ -782,37 +844,29 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
                         ui.end_row();
                     }
                 });
+                ui.add_space(6.0);
+                ui.checkbox(&mut rd.preview, tr!("{} Preview on the canvas", "{} Prévia na tela", icon::EYE));
                 out = buttons(ui, tr!("Repeat", "Repetir"));
             });
-            if out == Outcome::Ok
-                && let Some(doc) = app.doc_mut() {
-                    let idx = if st.only_selected { doc.selected_indices() } else { vec![doc.active] };
-                    doc.checkpoint(tr!("Repeat", "Repetir"));
-                    let (dw, dh) = (doc.width as i32, doc.height as i32);
-                    for i in idx {
-                        let l = &mut doc.layers[i];
-                        if l.locked {
-                            continue;
-                        }
-                        let (w, h) = (l.width(), l.height());
-                        // (position, size, phase) per axis.
-                        let ((nx, nw, ox), (ny, nh, oy)) = if st.fill_canvas {
-                            // Both sides of the layer, left/up included, without moving the original.
-                            (
-                                if st.axis.h() { transform::fill_span(l.x, w, dw as u32) } else { (l.x, w, 0) },
-                                if st.axis.v() { transform::fill_span(l.y, h, dh as u32) } else { (l.y, h, 0) },
-                            )
-                        } else {
-                            ((l.x, if st.axis.h() { w * st.nx } else { w }, 0), (l.y, if st.axis.v() { h * st.ny } else { h }, 0))
-                        };
-                        l.map_all(|img| transform::tile_from(img, ox, oy, nw, nh), |m| transform::tile_from(m, ox, oy, nw, nh));
-                        l.x = nx;
-                        l.y = ny;
-                    }
-                    if !st.fill_canvas && st.grow_canvas {
-                        grow_canvas(doc);
-                    }
+            let doc = &mut app.tabs[tab].doc;
+            let want = (rd.preview && out == Outcome::Open && !closed).then_some(rd.st);
+            if rd.shown.as_ref().map(|s| s.2) != want {
+                rd.restore(doc);
+                if let Some(st) = want {
+                    let ids: Vec<u64> = doc.layers.iter().map(|l| l.id).collect();
+                    let before = doc.layers.clone();
+                    let size = (doc.width, doc.height);
+                    apply_repeat(doc, &st);
+                    // Keep only the layers the preview changed.
+                    let changed = before.into_iter().zip(&ids).filter(|(l, _)| doc.layers.iter().any(|x| x.id == l.id && (x.rev != l.rev || x.x != l.x || x.y != l.y))).map(|(l, _)| l).collect();
+                    rd.shown = Some((changed, size, st));
                 }
+            }
+            if out == Outcome::Ok {
+                rd.restore(doc);
+                doc.checkpoint(tr!("Repeat", "Repetir"));
+                apply_repeat(doc, &rd.st);
+            }
             out == Outcome::Open && !closed
         }
 
@@ -932,6 +986,40 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
                 Some(_) => false,
                 None => !closed,
             }
+        }
+
+        Dialog::Rasterize { layer, dont_ask } => {
+            let mut out = Outcome::Open;
+            let what = app.tab().and_then(|t| t.doc.layers.iter().find(|l| l.id == *layer)).map(|l| (l.name.clone(), l.text.is_some()));
+            let Some((name, is_text)) = what else { return };
+            let title = if is_text { tr!("Turn the text into pixels?", "Transformar o texto em pixels?") } else { tr!("Turn the shape into pixels?", "Transformar a forma em pixels?") };
+            let closed = center_modal(ctx, "rasterize", title, icon::WARNING, |ui| {
+                ui.set_max_width(380.0);
+                if is_text {
+                    ui.label(tr!("\"{name}\" is a text layer. Painting on it turns it into an ordinary image: you can no longer change its words, font or size.", "\"{name}\" é uma camada de texto. Pintar nela a transforma numa imagem comum: não dá mais para mudar as palavras, a fonte ou o tamanho.";));
+                } else {
+                    ui.label(tr!("\"{name}\" is a shape layer. Painting on it turns it into an ordinary image: you can no longer change its colors, gradient, stroke or corners, and resizing will no longer redraw it sharp.", "\"{name}\" é uma camada de forma. Pintar nela a transforma numa imagem comum: não dá mais para mudar as cores, o degradê, a borda ou os cantos, e redimensionar não vai mais redesenhá-la nítida.";));
+                }
+                ui.add_space(6.0);
+                ui.label(RichText::new(tr!("Tip: to keep it editable, paint on a new layer above it.", "Dica: para mantê-la editável, pinte numa camada nova por cima.")).small().color(theme::TEXT_DIM));
+                ui.add_space(8.0);
+                ui.checkbox(dont_ask, tr!("Don't show this again", "Não mostrar novamente"));
+                out = buttons(ui, tr!("Turn into pixels", "Transformar em pixels"));
+            });
+            if out == Outcome::Ok {
+                if *dont_ask {
+                    app.ed.settings.warn_rasterize = false;
+                }
+                if let Some(doc) = app.doc_mut()
+                    && let Some(i) = doc.layers.iter().position(|l| l.id == *layer)
+                {
+                    doc.checkpoint(tr!("Turn into pixels", "Transformar em pixels"));
+                    let l = &mut doc.layers[i];
+                    l.image_mut();
+                    l.touch();
+                }
+            }
+            out == Outcome::Open && !closed
         }
 
         Dialog::ConfirmQuit => {
@@ -1102,10 +1190,16 @@ fn next_pot(v: u32) -> u32 {
 /// Lays out the layers following the atlas options.
 fn arrange_atlas(doc: &mut Document, st: &AtlasState, pad: u32, pot: bool) {
     let mut idx: Vec<usize> = if st.only_selected { doc.selected_indices() } else { (0..doc.layers.len()).collect() };
-    idx.retain(|&i| doc.layers[i].visible && !doc.layers[i].locked);
+    idx.retain(|&i| doc.layers[i].visible && !doc.layers[i].fixed_position());
     if idx.is_empty() {
         return;
     }
+    // Layers with a locked position stay where they are; the others are arranged around them.
+    let fixed: Vec<IRect> = doc.layers.iter().filter(|l| l.visible && l.fixed_position()).map(|l| l.rect()).collect();
+    let fixed_w = fixed.iter().map(|r| r.right()).max().unwrap_or(0).max(0) as u32;
+    let fixed_h = fixed.iter().map(|r| r.bottom()).max().unwrap_or(0).max(0) as u32;
+    // The first free strip / cell position at or after `at` (strips: along y or x).
+    let clear = |r: IRect| fixed.iter().all(|f| !f.intersects(&r));
     doc.checkpoint(tr!("Arrange atlas", "Organizar atlas"));
     // Keep the order the user sees (top to bottom, left to right).
     idx.sort_by_key(|&i| match st.mode {
@@ -1114,7 +1208,7 @@ fn arrange_atlas(doc: &mut Document, st: &AtlasState, pad: u32, pot: bool) {
     });
 
     let resize_layer = |l: &mut Layer, w: u32, h: u32| {
-        if (w, h) != (l.width(), l.height()) {
+        if (w, h) != (l.width(), l.height()) && !l.fixed_size() {
             let f = image::imageops::FilterType::CatmullRom;
             l.map_all(|i| image::imageops::resize(i, w, h, f), |m| image::imageops::resize(m, w, h, f));
         }
@@ -1154,8 +1248,8 @@ fn arrange_atlas(doc: &mut Document, st: &AtlasState, pad: u32, pot: bool) {
     let sizes: Vec<(u32, u32)> = idx.iter().map(|&i| (doc.layers[i].width(), doc.layers[i].height())).collect();
     let (w, h) = match st.mode {
         AtlasMode::Compact => {
-            let fitted = if st.keep_size { atlas::pack(&sizes, doc.width, doc.height, pad).map(|p| (doc.width, doc.height, p)) } else { None };
-            let (w, h, pos) = fitted.unwrap_or_else(|| atlas::pack_auto(&sizes, pad, 0, 0, pot));
+            let fitted = if st.keep_size { atlas::pack(&sizes, doc.width, doc.height, pad, &fixed).map(|p| (doc.width, doc.height, p)) } else { None };
+            let (w, h, pos) = fitted.unwrap_or_else(|| atlas::pack_auto(&sizes, pad, fixed_w, fixed_h, pot, &fixed));
             for (k, &i) in idx.iter().enumerate() {
                 doc.layers[i].x = pos[k].0;
                 doc.layers[i].y = pos[k].1;
@@ -1173,16 +1267,28 @@ fn arrange_atlas(doc: &mut Document, st: &AtlasState, pad: u32, pot: bool) {
                 let l = &mut doc.layers[i];
                 if rows {
                     fill_slot(l, side, l.height(), true, false);
+                } else {
+                    fill_slot(l, l.width(), side, false, true);
+                }
+                // Skip past locked layers in the way.
+                for _ in 0..fixed.len() + 1 {
+                    let r = if rows { IRect::new(0, at as i32, l.width() as i32, (l.height() + pad) as i32) } else { IRect::new(at as i32, 0, (l.width() + pad) as i32, l.height() as i32) };
+                    match fixed.iter().filter(|f| f.intersects(&r)).map(|f| if rows { f.bottom() } else { f.right() }).max() {
+                        Some(end) => at = end.max(0) as u32 + pad,
+                        None => break,
+                    }
+                }
+                if rows {
                     l.x = 0;
                     l.y = at as i32;
                     at += l.height() + pad;
                 } else {
-                    fill_slot(l, l.width(), side, false, true);
                     l.x = at as i32;
                     l.y = 0;
                     at += l.width() + pad;
                 }
             }
+            let at = at.max(if rows { fixed_h + pad } else { fixed_w + pad });
             let used = at.saturating_sub(pad);
             let other = if rows { doc.height } else { doc.width };
             let other = if st.keep_size && used <= other { other } else if pot { next_pot(used) } else { used };
@@ -1197,14 +1303,25 @@ fn arrange_atlas(doc: &mut Document, st: &AtlasState, pad: u32, pot: bool) {
                 cw = (doc.width.saturating_sub(pad * (cols - 1)) / cols).max(1);
                 ch = (doc.height.saturating_sub(pad * (rows - 1)) / rows).max(1);
             }
-            for (k, &i) in idx.iter().enumerate() {
+            // Cells covered by a locked layer are skipped.
+            let mut cell = 0u32;
+            let mut rows = rows;
+            for &i in &idx {
                 let l = &mut doc.layers[i];
                 fill_slot(l, cw, ch, true, true);
-                let (c, r) = (k as u32 % cols, k as u32 / cols);
-                l.x = (c * (cw + pad)) as i32;
-                l.y = (r * (ch + pad)) as i32;
+                let (x, y) = loop {
+                    let (c, r) = (cell % cols, cell / cols);
+                    cell += 1;
+                    let (x, y) = ((c * (cw + pad)) as i32, (r * (ch + pad)) as i32);
+                    if clear(IRect::new(x, y, cw as i32, ch as i32)) || cell > n * 64 {
+                        rows = rows.max(r + 1);
+                        break (x, y);
+                    }
+                };
+                l.x = x;
+                l.y = y;
             }
-            let (uw, uh) = (cols * cw + pad * (cols - 1), rows * ch + pad * (rows - 1));
+            let (uw, uh) = ((cols * cw + pad * (cols - 1)).max(fixed_w), (rows * ch + pad * (rows - 1)).max(fixed_h));
             if st.keep_size && uw <= doc.width && uh <= doc.height {
                 (doc.width, doc.height)
             } else if pot {
@@ -1458,4 +1575,35 @@ fn pack_dialog(app: &mut TexFlowApp, ctx: &egui::Context, s: &mut PackState) -> 
         return false;
     }
     out == Outcome::Open && !closed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atlas_leaves_locked_layers_in_place() {
+        let mut doc = Document::new("t", 256, 256);
+        let mut fixed = Layer::new("fixed", RgbaImage::new(100, 100));
+        fixed.lock_move = true;
+        fixed.x = 0;
+        fixed.y = 0;
+        doc.add_layer(fixed);
+        for k in 0..4 {
+            doc.add_layer(Layer::new(format!("l{k}"), RgbaImage::new(64, 64)));
+        }
+        for mode in [AtlasMode::Compact, AtlasMode::Rows, AtlasMode::Grid] {
+            for l in doc.layers.iter_mut().filter(|l| !l.lock_move) {
+                l.x = 10;
+                l.y = 10;
+            }
+            let st = AtlasState { keep_size: true, mode, fill: Fill::None, repeats: 0, cols: 0, only_selected: false };
+            arrange_atlas(&mut doc, &st, 2, false);
+            let f = doc.layers.iter().find(|l| l.lock_move).unwrap().rect();
+            assert_eq!((f.x, f.y), (0, 0));
+            for l in doc.layers.iter().filter(|l| !l.lock_move && l.width() == 64) {
+                assert!(!l.rect().intersects(&f), "{mode:?}: {:?} overlaps {:?}", l.rect(), f);
+            }
+        }
+    }
 }

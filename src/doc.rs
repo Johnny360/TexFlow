@@ -206,6 +206,11 @@ pub struct Layer {
     /// Set on layers made with the shape tool: the shape is redrawn from this when it is edited
     /// or resized. Painting on the pixels turns the layer into a plain image.
     pub shape: Option<crate::ops::paint::ShapeStyle>,
+    /// The layer keeps its place: it cannot be moved, and "Arrange atlas" leaves it where it is
+    /// (the other layers go around it). `locked` locks everything.
+    pub lock_move: bool,
+    /// The layer keeps its size and angle (Transform only moves it; the atlas does not resize it).
+    pub lock_size: bool,
     /// Set on text layers: the text is drawn again from this whenever it changes.
     pub text: Option<crate::text::TextData>,
     /// What the pixels were drawn from by the last transform (see [`Frame`]).
@@ -234,6 +239,8 @@ impl Layer {
             opacity: 1.0,
             blend: BlendMode::Normal,
             shape: None,
+            lock_move: false,
+            lock_size: false,
             text: None,
             frame: None,
             rev: next_id(),
@@ -299,9 +306,43 @@ impl Layer {
         }
     }
 
+    /// The layer may not be moved.
+    pub fn fixed_position(&self) -> bool {
+        self.locked || self.lock_move
+    }
+
+    /// The layer may not be scaled or rotated.
+    pub fn fixed_size(&self) -> bool {
+        self.locked || self.lock_size
+    }
+
     /// True for layers drawn from data (shapes and text), which stay editable.
     pub fn is_vector(&self) -> bool {
         self.shape.is_some() || self.text.is_some()
+    }
+
+    /// Angle of the layer (radians): 0 unless it was rotated with Transform.
+    pub fn angle(&self) -> f32 {
+        self.frame().map_or(0.0, |f| f.angle)
+    }
+
+    /// Turns a shape or text layer to `angle` (radians) around its centre, redrawing it from its
+    /// data (no quality loss).
+    pub fn set_angle(&mut self, angle: f32) {
+        if !self.is_vector() || self.has_adjustment_masks() {
+            return;
+        }
+        if self.frame.is_none() {
+            if angle == 0.0 {
+                return;
+            }
+            let (w, h) = (self.width() as f32, self.height() as f32);
+            self.frame = Some(Frame { source: self.image.clone(), mask: self.mask.clone(), w, h, angle: 0.0 });
+        }
+        if let Some(f) = &mut self.frame {
+            f.angle = angle;
+        }
+        self.refresh();
     }
 
     /// Draws a shape or text layer again from its data, keeping its place, size and angle.

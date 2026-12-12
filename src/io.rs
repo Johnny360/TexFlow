@@ -157,6 +157,10 @@ struct LayerEntry {
     shape: Option<crate::ops::paint::ShapeStyle>,
     #[serde(default)]
     text: Option<crate::text::TextData>,
+    #[serde(default)]
+    lock_move: bool,
+    #[serde(default)]
+    lock_size: bool,
     /// Unrotated pixels and box of a transformed layer (see `doc::Frame`).
     #[serde(default)]
     frame: Option<FrameEntry>,
@@ -236,6 +240,8 @@ pub fn save_texf(doc: &Document, path: &Path) -> Result<()> {
             };
             entries.push(LayerEntry {
                 text: l.text.clone(),
+                lock_move: l.lock_move,
+                lock_size: l.lock_size,
                 frame,
                 adjustments,
                 name: l.name.clone(),
@@ -302,6 +308,8 @@ pub fn load_texf(path: &Path) -> Result<Document> {
         l.alpha_locked = e.alpha_locked;
         l.shape = e.shape;
         l.text = e.text;
+        l.lock_move = e.lock_move;
+        l.lock_size = e.lock_size;
         if let Some(f) = e.frame {
             let source = image::load_from_memory_with_format(&read(&f.source)?, ImageFormat::Png)?.to_rgba8();
             let mask = match f.mask {

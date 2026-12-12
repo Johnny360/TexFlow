@@ -308,6 +308,57 @@ pub enum Drag {
 
 /// Selected pixels lifted out of their layer while the move tool drags them.
 /// One edge of the selection outline, in document pixels.
+/// Text being typed on the canvas: the layer, the cursor (a character index) and whether the
+/// whole text is selected (typing replaces it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextCaret {
+    pub layer: u64,
+    pub pos: usize,
+    pub all: bool,
+}
+
+/// From text space (the anchor at 0, 0) to document pixels, as the layer is drawn.
+pub fn text_to_doc(l: &Layer, t: &crate::text::TextData, x: f32, y: f32) -> (f32, f32) {
+    let (sx, sy) = (t.offset.0 as f32 + x, t.offset.1 as f32 + y);
+    match l.frame() {
+        None => (l.x as f32 + sx, l.y as f32 + sy),
+        Some(f) => {
+            let pl = l.placement();
+            let (u, v) = (sx / f.source.width().max(1) as f32 - 0.5, sy / f.source.height().max(1) as f32 - 0.5);
+            pl.to_doc(u * pl.w, v * pl.h)
+        }
+    }
+}
+
+/// Inverse of [`text_to_doc`].
+fn doc_to_text(l: &Layer, t: &crate::text::TextData, x: f32, y: f32) -> (f32, f32) {
+    let (sx, sy) = match l.frame() {
+        None => (x - l.x as f32, y - l.y as f32),
+        Some(f) => {
+            let pl = l.placement();
+            let (lx, ly) = pl.to_local(x, y);
+            ((lx / pl.w.max(1e-3) + 0.5) * f.source.width() as f32, (ly / pl.h.max(1e-3) + 0.5) * f.source.height() as f32)
+        }
+    };
+    (sx - t.offset.0 as f32, sy - t.offset.1 as f32)
+}
+
+/// The character boundary of the text nearest to a document point.
+fn caret_at(l: &Layer, t: &crate::text::TextData, p: Pos2) -> usize {
+    let (x, y) = doc_to_text(l, t, p.x, p.y);
+    let lay = crate::text::carets(t);
+    // Lines first (the baseline under / above the point), then the nearest place on it.
+    let mid = (lay.ascent - lay.descent) / 2.0;
+    lay.carets
+        .iter()
+        .enumerate()
+        .min_by(|a, b| {
+            let d = |c: &crate::text::Caret| ((c.y - mid - y) * 3.0).powi(2) + (c.x - x).powi(2);
+            d(a.1).total_cmp(&d(b.1))
+        })
+        .map_or(0, |(i, _)| i)
+}
+
 /// A run of the selection outline, in document pixels.
 pub type Polyline = Vec<(f32, f32)>;
 
@@ -648,6 +699,45 @@ pub fn show(ui: &mut egui::Ui, tab: &mut Tab, ed: &mut Editor, blocked: Blocked)
                     }
                 }
                 ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            }
+        }
+    }
+
+    // Text tool: a box around the text and the blinking cursor while typing.
+    if ed.tool != Tool::Text || ed.text_caret.is_some_and(|c| doc.active_layer().is_none_or(|l| l.id != c.layer || l.text.is_none())) {
+        ed.text_caret = None;
+    }
+    if ed.tool == Tool::Text
+        && let Some(l) = doc.active_layer()
+        && let Some(t) = &l.text
+    {
+        let corners = l.placement().corners().map(|c| xf.to_screen(c.0, c.1));
+        let typing = ed.text_caret.filter(|c| c.layer == l.id);
+        let col = if typing.is_some() { theme::ACCENT } else { Color32::from_white_alpha(140) };
+        let mut ring = corners.to_vec();
+        ring.push(corners[0]);
+        if typing.is_some_and(|c| c.all) {
+            painter.add(egui::Shape::convex_polygon(corners.to_vec(), theme::ACCENT.gamma_multiply(0.25), Stroke::NONE));
+        }
+        painter.extend(egui::Shape::dashed_line(&ring, Stroke::new(1.0, col), 5.0, 3.0));
+        // The anchor: where the first line starts.
+        let a = text_to_doc(l, t, 0.0, 0.0);
+        painter.circle_filled(xf.to_screen(a.0, a.1), 2.5, col);
+        if let Some(c) = typing
+            && !c.all
+        {
+            let lay = crate::text::carets(t);
+            if let Some(k) = lay.carets.get(c.pos.min(lay.carets.len().saturating_sub(1))) {
+                let (s, co) = k.angle.sin_cos();
+                let top = text_to_doc(l, t, k.x + lay.ascent * s, k.y - lay.ascent * co);
+                let bottom = text_to_doc(l, t, k.x - lay.descent * s, k.y + lay.descent * co);
+                let blink = (ctx.input(|i| i.time) * 1.6).fract() < 0.6;
+                if blink {
+                    let (a, b) = (xf.to_screen(top.0, top.1), xf.to_screen(bottom.0, bottom.1));
+                    painter.line_segment([a, b], Stroke::new(3.0, Color32::from_black_alpha(160)));
+                    painter.line_segment([a, b], Stroke::new(1.5, Color32::WHITE));
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
             }
         }
     }
@@ -1364,6 +1454,18 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
         }
     }
 
+    // Painting turns a shape or text layer into plain pixels: ask first (unless told not to).
+    let paints = matches!(ed.tool, Tool::Brush | Tool::Eraser | Tool::Fill | Tool::Gradient) && ed.target == Target::Pixels;
+    if paints
+        && settings.warn_rasterize
+        && ed.drag.is_none()
+        && (pressed || resp.drag_started_by(egui::PointerButton::Primary))
+        && let Some(l) = doc.active_layer().filter(|l| l.is_vector() && !l.locked)
+    {
+        ed.rasterize_prompt = Some(l.id);
+        return;
+    }
+
     match ed.tool {
         Tool::Move => {
             // Pressing inside the selection drags those pixels of the active layer.
@@ -1420,7 +1522,7 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
                             } else {
                                 doc.select_layer(i, false);
                             }
-                            let layers: Vec<usize> = doc.selected_indices().into_iter().filter(|&i| !doc.layers[i].locked).collect();
+                            let layers: Vec<usize> = doc.selected_indices().into_iter().filter(|&i| !doc.layers[i].fixed_position()).collect();
                             let starts = layers.iter().map(|&i| (doc.layers[i].x, doc.layers[i].y)).collect();
                             ed.drag = Some(Drag::Move { layers, grab: p, starts, checkpointed: false });
                         }
@@ -1520,7 +1622,14 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
                         ed.transform = Some(TransformState::new(doc.layers[i].id, pl));
                         ed.drag = Some(Drag::Transform { handle: Handle::Move, grab: p, start: pl, crop: FULL });
                     } else if let Some(h) = handle {
-                        ed.drag = Some(Drag::Transform { handle: h, grab: p, start: t.place, crop: t.crop });
+                        // Locked position: no moving; locked size: no scaling or rotating.
+                        let allowed = active.map(|a| &doc.layers[a]).is_none_or(|l| match h {
+                            Handle::Move => !l.fixed_position(),
+                            Handle::Rotate | Handle::Scale(..) => !l.fixed_size(),
+                        });
+                        if allowed {
+                            ed.drag = Some(Drag::Transform { handle: h, grab: p, start: t.place, crop: t.crop });
+                        }
                     }
                 }
             if let (Some(Drag::Transform { handle, grab, start, crop }), Some(p), Some(t)) = (&ed.drag, pointer, &ed.transform) {
@@ -1766,10 +1875,23 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
                     l.visible && l.text.is_some() && px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h
                 });
                 match hit {
-                    Some(i) => doc.select_layer(i, false),
-                    None => add_text_layer(doc, &settings, p),
+                    Some(i) => {
+                        doc.select_layer(i, false);
+                        let l = &doc.layers[i];
+                        let t = l.text.as_ref().unwrap();
+                        // Double-click selects the whole text.
+                        let all = resp.double_clicked_by(egui::PointerButton::Primary);
+                        ed.text_caret = Some(TextCaret { layer: l.id, pos: caret_at(l, t, p), all });
+                    }
+                    // A click outside the text being typed just ends it; the next one starts a new text.
+                    None if ed.text_caret.is_some() => ed.text_caret = None,
+                    None => {
+                        add_text_layer(doc, &settings, p);
+                        let l = &doc.layers[doc.active];
+                        let n = l.text.as_ref().map_or(0, |t| t.content.chars().count());
+                        ed.text_caret = Some(TextCaret { layer: l.id, pos: n, all: true });
+                    }
                 }
-                ed.focus_text = true;
             }
         }
 
@@ -2012,6 +2134,29 @@ mod tests {
         // Painting turns it into plain pixels with a straight box.
         doc.layers[doc.active].image_mut();
         assert_eq!(doc.layers[doc.active].placement().angle, 0.0);
+    }
+
+    #[test]
+    fn rotated_text_maps_both_ways_and_finds_its_caret() {
+        let mut doc = Document::new("t", 400, 400);
+        let mut s = Settings::default();
+        s.text.size = 40.0;
+        add_text_layer(&mut doc, &s, pos2(100.0, 200.0));
+        let l = &mut doc.layers[doc.active];
+        l.text.as_mut().unwrap().content = "Hello".into();
+        l.refresh();
+        l.set_angle(0.6);
+        let l = &doc.layers[doc.active];
+        assert!((l.angle() - 0.6).abs() < 1e-5);
+        let t = l.text.as_ref().unwrap();
+        let p = text_to_doc(l, t, 12.0, -5.0);
+        let back = doc_to_text(l, t, p.0, p.1);
+        assert!((back.0 - 12.0).abs() < 0.01 && (back.1 + 5.0).abs() < 0.01, "{back:?}");
+        // A click on the end of the word puts the cursor after the last letter.
+        let lay = crate::text::carets(t);
+        let end = lay.carets[5];
+        let q = text_to_doc(l, t, end.x, end.y - 10.0);
+        assert_eq!(caret_at(l, t, pos2(q.0, q.1)), 5);
     }
 
     #[test]

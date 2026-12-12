@@ -141,11 +141,12 @@ pub fn options_bar(app: &mut TexFlowApp, ui: &mut egui::Ui) {
     let left_rect = egui::Rect::from_min_max(bar.min, egui::pos2((bar.right() - right_w - 12.0).max(bar.left()), bar.bottom()));
     ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
         ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
-        // When the window is too narrow the options scroll sideways (mouse wheel or drag).
+        // When the window is too narrow the options scroll sideways with the mouse wheel. No
+        // scroll bar: it would grow over the options when the mouse passes over it.
         ui.style_mut().always_scroll_the_only_direction = true;
         egui::ScrollArea::horizontal()
             .id_salt("options-scroll")
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| ui.horizontal(|ui| {
         ui.spacing_mut().slider_width = 110.0;
         // Number fields keep a minimum width, so typing does not shift everything to their right.
@@ -172,7 +173,7 @@ pub fn options_bar(app: &mut TexFlowApp, ui: &mut egui::Ui) {
                     app.dialog = app.tab().map(|t| Dialog::atlas(&t.doc));
                 }
                 if ui.button(tr!("{} Repeat…", "{} Repetir…", icon::REPEAT)).on_hover_text(tr!("Clone the layer to the side, below, or both ways", "Clonar a camada ao lado, embaixo ou nos dois sentidos")).clicked() {
-                    app.dialog = app.tab().map(|t| Dialog::repeat(&t.doc));
+                    app.dialog = app.tab().map(|t| Dialog::repeat(&t.doc, app.active));
                 }
                 if n > 1 {
                     ui.label(RichText::new(tr!("{n} selected", "{n} selecionadas";)).color(theme::ACCENT));
@@ -289,6 +290,20 @@ pub fn options_bar(app: &mut TexFlowApp, ui: &mut egui::Ui) {
                     l.text = Some(crate::text::TextData { content: t.content, offset: t.offset, ..after });
                     l.refresh();
                 }
+                // Rotation of the text being edited (also possible with Transform).
+                if let Some(id) = app.ed.text_synced
+                    && let Some(d) = app.doc_mut()
+                    && let Some(i) = d.layers.iter().position(|l| l.id == id && l.text.is_some())
+                {
+                    ui.separator();
+                    let mut deg = d.layers[i].angle().to_degrees();
+                    let r = widgets::num(ui, egui::DragValue::new(&mut deg).range(-360.0..=360.0).speed(0.5).max_decimals(1).prefix(format!("{} ", icon::ARROW_CLOCKWISE)).suffix("°"), "⟳ -360.0°")
+                        .on_hover_text(tr!("Rotation of the text", "Rotação do texto"));
+                    if r.changed() {
+                        d.checkpoint_merge(tr!("Rotate text", "Girar texto"), gesture);
+                        d.layers[i].set_angle(deg.to_radians());
+                    }
+                }
             }
             Tool::Eyedropper => {
                 widgets::help(ui, tr!("Click (or drag) on the image to pick the primary color.", "Clique (ou arraste) na imagem para pegar a cor primária."));
@@ -347,27 +362,44 @@ fn text_options(ui: &mut egui::Ui, t: &mut crate::text::TextData) {
         ui.label(RichText::new(tr!("Loading fonts…", "Carregando fontes…")).color(theme::TEXT_DIM));
         return;
     }
+    // A menu that stays open while typing in its search field (a combo box closed on that click).
     let filter_id = egui::Id::unique("text-font-filter");
-    egui::ComboBox::from_id_salt("text-font")
-        .width(150.0)
-        .height(320.0)
-        .selected_text(RichText::new(&t.font))
-        .show_ui(ui, |ui| {
+    let label = RichText::new(format!("{}  {}", t.font, icon::CARET_DOWN));
+    egui::containers::menu::MenuButton::from_button(egui::Button::new(label).min_size(vec2(150.0, 0.0)).truncate())
+        .config(sticky_menu())
+        .ui(ui, |ui| {
             let mut filter: String = ui.data(|d| d.get_temp(filter_id)).unwrap_or_default();
-            let r = ui.add(egui::TextEdit::singleline(&mut filter).hint_text(tr!("Search fonts", "Buscar fonte")).desired_width(200.0));
+            let r = ui.add(egui::TextEdit::singleline(&mut filter).hint_text(tr!("Search fonts", "Buscar fonte")).desired_width(220.0));
             if r.changed() {
                 ui.data_mut(|d| d.insert_temp(filter_id, filter.clone()));
             }
-            r.request_focus();
+            if !r.has_focus() && ui.memory(|m| m.focused().is_none()) {
+                r.request_focus();
+            }
             ui.separator();
             let f = filter.to_lowercase();
-            for fam in crate::text::families().into_iter().filter(|n| f.is_empty() || n.to_lowercase().contains(&f)) {
-                let sel = fam.eq_ignore_ascii_case(&t.font);
-                if ui.selectable_label(sel, RichText::new(&fam)).clicked() {
-                    t.font = fam;
+            let mut picked = None;
+            egui::ScrollArea::vertical().max_height(340.0).auto_shrink([false, true]).show(ui, |ui| {
+                ui.set_min_width(220.0);
+                for fam in crate::text::families().into_iter().filter(|n| f.is_empty() || n.to_lowercase().contains(&f)) {
+                    let sel = fam.eq_ignore_ascii_case(&t.font);
+                    let r = ui.selectable_label(sel, RichText::new(&fam));
+                    if sel && r.gained_focus() {
+                        r.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    if r.clicked() {
+                        picked = Some(fam);
+                    }
                 }
+            });
+            if let Some(fam) = picked {
+                t.font = fam;
+                ui.data_mut(|d| d.remove::<String>(filter_id));
+                ui.close();
             }
-        });
+        })
+        .0
+        .on_hover_text(tr!("Font", "Fonte"));
     if let Some((used, false)) = crate::text::used_family(t) {
         ui.label(RichText::new(icon::WARNING).color(egui::Color32::from_rgb(0xF5, 0xC2, 0x4C))).on_hover_text(tr!(
             "\"{}\" is not installed on this computer: the text is drawn with \"{used}\".\nInstall the font (or pick another one) to see it as it was made.",
@@ -393,6 +425,11 @@ fn text_options(ui: &mut egui::Ui, t: &mut crate::text::TextData) {
     ui.separator();
     widgets::num(ui, egui::DragValue::new(&mut t.line_height).range(0.5..=4.0).speed(0.01).max_decimals(2).prefix("↕ "), "↕ 4.00").on_hover_text(tr!("Line spacing (× font size)", "Espaço entre linhas (× tamanho da fonte)"));
     widgets::num(ui, egui::DragValue::new(&mut t.tracking).range(-200.0..=500.0).speed(0.1).max_decimals(1).prefix("↔ "), "↔ -200.0").on_hover_text(tr!("Letter spacing (px)", "Espaço entre letras (px)"));
+    ui.separator();
+    widgets::num(ui, egui::DragValue::new(&mut t.arc).range(-360.0..=360.0).speed(1.0).max_decimals(0).prefix("◠ ").suffix("°"), "◠ -360°").on_hover_text(tr!(
+        "Arc: bends the text along a circle, like the name on a round badge.\nPositive bulges up (top of the badge), negative curves down (bottom). 0 = straight; 360 = a full circle.",
+        "Arco: curva o texto num círculo, como o nome num escudo redondo.\nPositivo curva para cima (parte de cima do escudo), negativo para baixo (parte de baixo). 0 = reto; 360 = um círculo inteiro."
+    ));
 }
 
 fn shape_options(app: &mut TexFlowApp, ui: &mut egui::Ui) {
@@ -883,8 +920,9 @@ fn layers_panel_content(app: &mut TexFlowApp, ui: &mut egui::Ui) {
                                         .0
                                         .on_hover_text(tr!("Blend mode", "Modo de mistura"));
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let (lock, col) = if l.locked { (icon::LOCK, theme::WARN) } else { (icon::LOCK_OPEN, theme::TEXT_DIM) };
-                                        let tip = if l.locked { tr!("Unlock layer", "Destravar camada") } else { tr!("Lock layer (prevents moving and painting)", "Travar camada (impede mover e pintar)") };
+                                        let partial = !l.locked && (l.lock_move || l.lock_size);
+                                        let (lock, col) = if l.locked { (icon::LOCK, theme::WARN) } else if partial { (icon::LOCK, theme::ACCENT) } else { (icon::LOCK_OPEN, theme::TEXT_DIM) };
+                                        let tip = if l.locked { tr!("Unlock layer", "Destravar camada") } else if partial { tr!("Position or size locked (see Properties). Click to lock everything", "Posição ou tamanho travados (veja Propriedades). Clique para travar tudo") } else { tr!("Lock layer (prevents moving and painting)", "Travar camada (impede mover e pintar)") };
                                         if ui.add(egui::Button::new(RichText::new(lock).color(col).size(13.0)).frame(false)).on_hover_text(tip).clicked() {
                                             action = Some(LayerAction::ToggleLock(i));
                                         }
@@ -1111,7 +1149,7 @@ fn quick_actions(app: &mut TexFlowApp, ui: &mut egui::Ui) {
         Some(0) => app.dialog = crate::dialogs::open_adjust(app),
         Some(1) => app.dialog = crate::dialogs::open_color_to_alpha(app),
         Some(2) => app.dialog = crate::dialogs::open_seamless(app),
-        Some(3) => app.dialog = app.tab().map(|t| Dialog::repeat(&t.doc)),
+        Some(3) => app.dialog = app.tab().map(|t| Dialog::repeat(&t.doc, app.active)),
         Some(4) => {
             app.settle();
             let c = app.ed.settings.primary;
@@ -1651,6 +1689,7 @@ fn properties(app: &mut TexFlowApp, ui: &mut egui::Ui) {
     let (mut x, mut y) = (l.x, l.y);
     let (lw, lh) = (l.width(), l.height());
     let has_mask = l.mask.is_some();
+    let (lock_all, lock_move, lock_size) = (l.locked, l.lock_move, l.lock_size);
     let is_shape = l.shape.is_some();
     let text_content = l.text.as_ref().map(|t| t.content.clone());
     let label_w = 74.0;
@@ -1674,8 +1713,9 @@ fn properties(app: &mut TexFlowApp, ui: &mut egui::Ui) {
     });
     row(ui, tr!("Position", "Posição"), &mut |ui| {
         let w = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).max(40.0);
-        let rx = ui.add_sized([w, 20.0], egui::DragValue::new(&mut x).prefix("x "));
-        let ry = ui.add_sized([w, 20.0], egui::DragValue::new(&mut y).prefix("y "));
+        let free = !(lock_all || lock_move);
+        let rx = ui.add_enabled(free, |ui: &mut egui::Ui| ui.add_sized([w, 20.0], egui::DragValue::new(&mut x).prefix("x ")));
+        let ry = ui.add_enabled(free, |ui: &mut egui::Ui| ui.add_sized([w, 20.0], egui::DragValue::new(&mut y).prefix("y ")));
         if rx.changed() || ry.changed() {
             if rx.drag_started() || ry.drag_started() || !(rx.dragged() || ry.dragged()) {
                 doc.checkpoint(tr!("Move layer", "Mover camada"));
@@ -1694,6 +1734,31 @@ fn properties(app: &mut TexFlowApp, ui: &mut egui::Ui) {
     });
     if transform {
         app.ed.tool = Tool::Transform;
+    }
+    // Locks: everything, or only the position / only the size, each on its own.
+    let mut locks = (lock_all, lock_move, lock_size);
+    row(ui, tr!("Lock", "Travar"), &mut |ui| {
+        let w = ((ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0).max(30.0);
+        let b = |ui: &mut egui::Ui, on: bool, enabled: bool, ic: &str, text: &str, tip: &str| {
+            ui.add_enabled(enabled, egui::Button::new(format!("{ic} {text}")).selected(on).truncate().min_size(vec2(w, 20.0)))
+                .on_hover_text(tip)
+                .on_disabled_hover_text(tr!("Included in \"All\"", "Incluído em \"Tudo\""))
+                .clicked()
+        };
+        if b(ui, locks.0, true, if locks.0 { icon::LOCK } else { icon::LOCK_OPEN }, tr!("All", "Tudo"), tr!("No moving, resizing or painting", "Sem mover, redimensionar nem pintar")) {
+            locks.0 = !locks.0;
+        }
+        if b(ui, locks.1 || locks.0, !locks.0, icon::ARROWS_OUT_CARDINAL, tr!("Position", "Posição"), tr!("The layer keeps its place: it can't be moved, and \"Arrange atlas\" arranges the other layers around it", "A camada fica no lugar: não dá para movê-la, e o \"Organizar atlas\" organiza as outras camadas em volta dela")) {
+            locks.1 = !locks.1;
+        }
+        if b(ui, locks.2 || locks.0, !locks.0, icon::CORNERS_OUT, tr!("Size", "Tamanho"), tr!("The layer keeps its size and angle: Transform only moves it, and the atlas does not resize it", "A camada mantém tamanho e ângulo: o Transformar só move, e o atlas não a redimensiona")) {
+            locks.2 = !locks.2;
+        }
+    });
+    if locks != (lock_all, lock_move, lock_size) {
+        doc.checkpoint(tr!("Lock layer", "Travar camada"));
+        let l = &mut doc.layers[doc.active];
+        (l.locked, l.lock_move, l.lock_size) = locks;
     }
     if let Some(mut content) = text_content {
         ui.add_space(4.0);
