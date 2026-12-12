@@ -6,8 +6,8 @@ use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureO
 use egui_phosphor::regular as icon;
 use image::{GrayImage, RgbaImage, imageops};
 
-use crate::app::{CanvasBg, Editor, GridMode, Settings, Tab, Tool, layer_weight};
-use crate::doc::{Document, IRect, Layer, Selection, Target};
+use crate::app::{CanvasBg, Editor, GridMode, SelShape, Settings, ShapeFill, ShapeKind, Tab, Tool, layer_weight, with_alpha_lock};
+use crate::doc::{BlendMode, Document, IRect, Layer, Selection, Target, composite_layers};
 use crate::ops::atlas::{self, Guide};
 use crate::ops::paint;
 use crate::ops::transform::{self, Placement};
@@ -42,6 +42,57 @@ pub struct Textures {
     checker_dark: Option<TextureHandle>,
     checker_light: Option<TextureHandle>,
     smooth: bool,
+    /// Layers flattened on the CPU, for blend modes the GPU drawing cannot do.
+    blend_group: Option<CompTex>,
+    /// Corner preview of the final texture.
+    preview: Option<CompTex>,
+}
+
+struct CompTex {
+    key: u64,
+    tex: TextureHandle,
+    at: f64,
+}
+
+/// Changes whenever anything that affects how these layers look changes.
+fn layers_key(layers: &[&Layer], w: u32, h: u32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hs = std::collections::hash_map::DefaultHasher::new();
+    (w, h).hash(&mut hs);
+    for l in layers {
+        (l.id, l.rev, l.generation, l.x, l.y, l.opacity.to_bits(), l.blend as u8, l.visible).hash(&mut hs);
+    }
+    hs.finish()
+}
+
+/// A texture made from `make`, remade when `key` changes but at most every `every` seconds.
+#[allow(clippy::too_many_arguments)]
+fn cached_tex(slot: &mut Option<CompTex>, ctx: &egui::Context, name: &str, key: u64, now: f64, every: f64, opts: TextureOptions, make: impl FnOnce() -> RgbaImage) -> egui::TextureId {
+    match slot {
+        Some(c) if c.key == key => c.tex.id(),
+        Some(c) if now - c.at < every => {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(every));
+            c.tex.id()
+        }
+        _ => {
+            let img = make();
+            let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+            match slot {
+                Some(c) => {
+                    c.tex.set(ci, opts);
+                    c.key = key;
+                    c.at = now;
+                    c.tex.id()
+                }
+                None => {
+                    let tex = ctx.load_texture(name, ci, opts);
+                    let id = tex.id();
+                    *slot = Some(CompTex { key, tex, at: now });
+                    id
+                }
+            }
+        }
+    }
 }
 
 /// White with alpha = hidden amount: drawn black it is the mask thumbnail,
@@ -218,7 +269,37 @@ pub enum Drag {
     Marquee { start: Pos2, current: Pos2 },
     Paint { last: (f32, f32) },
     Select { start: (i32, i32), current: (i32, i32), mode: SelMode },
+    /// Freehand lasso: the points go into `Editor::lasso`.
+    Lasso,
     Transform { handle: Handle, grab: Pos2, start: Placement, crop: [f32; 4] },
+    /// Moving the selected pixels: they are lifted on the first movement.
+    Float { grab: Pos2, lifted: bool },
+    Gradient { start: Pos2, current: Pos2 },
+    Shape { start: Pos2, current: Pos2 },
+}
+
+/// Selected pixels lifted out of their layer while the move tool drags them.
+/// One edge of the selection outline, in document pixels.
+pub type Segment = [(f32, f32); 2];
+
+pub struct Floating {
+    pub layer_id: u64,
+    pub img: RgbaImage,
+    /// Where they were lifted from (document pixels) and how far they moved.
+    pub x: i32,
+    pub y: i32,
+    pub dx: i32,
+    pub dy: i32,
+    tex: Option<TextureHandle>,
+}
+
+/// What the canvas still lets the user do while a window is open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Blocked {
+    No,
+    /// Zoom and pan only.
+    Tools,
+    All,
 }
 
 /// Visual feedback of the move tool for this frame.
@@ -247,7 +328,7 @@ impl Xf {
     }
 }
 
-pub fn show(ui: &mut egui::Ui, tab: &mut Tab, ed: &mut Editor, blocked: bool) {
+pub fn show(ui: &mut egui::Ui, tab: &mut Tab, ed: &mut Editor, blocked: Blocked) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
     let ctx = ui.ctx().clone();
     let view = &mut tab.view;
@@ -263,7 +344,7 @@ pub fn show(ui: &mut egui::Ui, tab: &mut Tab, ed: &mut Editor, blocked: bool) {
 
     // ---- navigation: wheel zooms around the cursor, middle button / space / hand pans.
     let hover = resp.hover_pos();
-    if let Some(p) = hover.filter(|_| !blocked) {
+    if let Some(p) = hover.filter(|_| blocked != Blocked::All) {
         let (scroll, pinch) = ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
         let factor = pinch * (scroll * 0.0015).exp();
         if (factor - 1.0).abs() > 1e-4 {
@@ -279,7 +360,7 @@ pub fn show(ui: &mut egui::Ui, tab: &mut Tab, ed: &mut Editor, blocked: bool) {
 
     let space = ctx.input(|i| i.key_down(egui::Key::Space)) && !ctx.egui_wants_keyboard_input();
     let middle = ctx.input(|i| i.pointer.middle_down());
-    if resp.drag_started() && (middle || space || ed.tool == Tool::Hand) {
+    if resp.drag_started() && blocked != Blocked::All && (middle || space || ed.tool == Tool::Hand || blocked == Blocked::Tools) {
         ed.drag = Some(Drag::Pan);
     }
     if let Some(Drag::Pan) = ed.drag {
@@ -308,9 +389,16 @@ pub fn show(ui: &mut egui::Ui, tab: &mut Tab, ed: &mut Editor, blocked: bool) {
 
     // ---- tools
     let mut feedback = MoveFeedback::default();
-    if !blocked && !matches!(ed.drag, Some(Drag::Pan)) {
+    if blocked == Blocked::No && !matches!(ed.drag, Some(Drag::Pan)) {
         run_tool(&ctx, &resp, doc, ed, &xf, &mut feedback);
     }
+    // Right click: the layer under the pointer becomes the one the context menu acts on.
+    if blocked == Blocked::No && resp.secondary_clicked()
+        && let Some(i) = doc_pos.and_then(|p| pick_layer(doc, p))
+            && !doc.is_selected(i) {
+                doc.select_layer(i, false);
+            }
+    let now = ctx.input(|i| i.time);
 
     // ---- drawing
     let painter = ui.painter_at(rect);
@@ -347,20 +435,38 @@ pub fn show(ui: &mut egui::Ui, tab: &mut Tab, ed: &mut Editor, blocked: bool) {
     }
 
     let transforming = ed.transform.as_ref().map(|t| (t.layer_id, (t.place, t.crop)));
+    let trans_idx = transforming.and_then(|(id, _)| doc.layers.iter().position(|l| l.id == id));
+    // Blend modes other than Normal need the CPU: every layer up to the topmost one that uses
+    // them is flattened into one image (the layer being transformed is drawn on its own).
+    let group_top = doc.layers.iter().rposition(|l| l.visible && l.blend != BlendMode::Normal);
+    let group_tex = group_top.map(|k| {
+        let refs: Vec<&Layer> = doc.layers[..=k].iter().enumerate().filter(|(i, l)| l.visible && Some(*i) != trans_idx).map(|(_, l)| l).collect();
+        let key = layers_key(&refs, doc.width, doc.height);
+        let (w, h) = (doc.width, doc.height);
+        let opts = ed.textures.opts();
+        cached_tex(&mut ed.textures.blend_group, &ctx, "blend-group", key, now, 0.0, opts, || composite_layers(w, h, &refs))
+    });
+    #[allow(clippy::type_complexity)]
     let ids: Vec<(egui::TextureId, Rect, f32, Option<(Placement, [f32; 4])>)> = doc
         .layers
         .iter()
-        .filter(|l| l.visible)
-        .map(|l| {
+        .enumerate()
+        .filter(|(i, l)| l.visible && (group_top.is_none_or(|k| *i > k) || Some(*i) == trans_idx))
+        .map(|(_, l)| {
             let place = transforming.filter(|(id, _)| *id == l.id).map(|(_, p)| p);
             (ed.textures.layer(&ctx, l), xf.rect(l.rect()), l.opacity, place)
         })
         .collect();
     let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+    // "Hide outside": the layers are cut at the canvas border.
+    let view_clip = if ed.settings.clip_outside { doc_rect.intersect(rect) } else { rect };
     for &(tx, ty) in &tiles {
         let off = vec2(tx as f32 * doc_rect.width(), ty as f32 * doc_rect.height());
-        let clip = if tiles.len() > 1 { doc_rect.translate(off).intersect(rect) } else { rect };
+        let clip = if tiles.len() > 1 { doc_rect.translate(off).intersect(rect) } else { view_clip };
         let p = painter.with_clip_rect(clip);
+        if let Some(g) = group_tex {
+            p.image(g, doc_rect.translate(off), uv, Color32::WHITE);
+        }
         for &(id, r, op, place) in &ids {
             let tint = Color32::WHITE.gamma_multiply(op);
             match place {
@@ -372,14 +478,22 @@ pub fn show(ui: &mut egui::Ui, tab: &mut Tab, ed: &mut Editor, blocked: bool) {
         }
     }
 
+    // Selected pixels being moved.
+    if let Some(f) = &mut ed.floating {
+        let tex = f.tex.get_or_insert_with(|| {
+            let ci = egui::ColorImage::from_rgba_unmultiplied([f.img.width() as usize, f.img.height() as usize], f.img.as_raw());
+            ctx.load_texture("floating", ci, TEX_OPTIONS)
+        });
+        let r = xf.rect(IRect::new(f.x + f.dx, f.y + f.dy, f.img.width() as i32, f.img.height() as i32));
+        painter.with_clip_rect(view_clip).image(tex.id(), r, uv, Color32::WHITE);
+    }
+
     // Mask being painted: red "quick mask" overlay where it hides / does not apply.
-    if ed.target != Target::Pixels && ed.settings.mask_overlay {
-        if let Some(l) = doc.active_layer() {
-            if let Some(tex) = ed.textures.mask(&ctx, l, ed.target) {
+    if ed.target != Target::Pixels && ed.settings.mask_overlay
+        && let Some(l) = doc.active_layer()
+            && let Some(tex) = ed.textures.mask(&ctx, l, ed.target) {
                 painter.image(tex, xf.rect(l.rect()), uv, Color32::from_rgba_unmultiplied(230, 40, 60, 120));
             }
-        }
-    }
 
     // Dim everything outside the document (layers can stick out while arranging an atlas).
     if tiles.len() == 1 {
@@ -470,15 +584,74 @@ pub fn show(ui: &mut egui::Ui, tab: &mut Tab, ed: &mut Editor, blocked: bool) {
         painter.circle_stroke(c, 4.0, Stroke::new(1.0, theme::ACCENT));
     }
 
-    // Selection: marching ants around its bounds.
+    // Selection: marching ants along its outline.
     let t = ctx.input(|i| i.time);
-    let sel_rect = match &ed.drag {
-        Some(Drag::Select { start, current, .. }) => Some(IRect::from_points(*start, *current)),
-        _ => doc.selection.as_ref().map(|s| s.bounds),
-    };
-    if let Some(r) = sel_rect {
-        dashed_rect(&painter, xf.rect(r), t);
-        ctx.request_repaint_after(std::time::Duration::from_millis(60));
+    match &ed.drag {
+        Some(Drag::Select { start, current, .. }) => {
+            let r = xf.rect(IRect::from_points(*start, *current));
+            if ed.settings.sel_shape == SelShape::Ellipse {
+                dashed_ellipse(&painter, r, t);
+            } else {
+                dashed_rect(&painter, r, t);
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
+        _ => {
+            if let Some(sel) = &doc.selection {
+                let key = std::sync::Arc::as_ptr(&sel.mask) as usize;
+                if ed.sel_edges.as_ref().is_none_or(|(k, _)| *k != key) {
+                    ed.sel_edges = Some((key, selection_edges(&sel.mask, sel.bounds)));
+                }
+                let off = ed.floating.as_ref().map_or((0.0, 0.0), |f| (f.dx as f32, f.dy as f32));
+                let edges = &ed.sel_edges.as_ref().unwrap().1;
+                if edges.len() > 40_000 {
+                    dashed_rect(&painter, xf.rect(IRect { x: sel.bounds.x + off.0 as i32, y: sel.bounds.y + off.1 as i32, ..sel.bounds }), t);
+                } else {
+                    let phase = (t * 20.0) as f32 % 8.0;
+                    let mut white = Vec::with_capacity(edges.len());
+                    for [a, b] in edges {
+                        let (a, b) = (xf.to_screen(a.0 + off.0, a.1 + off.1), xf.to_screen(b.0 + off.0, b.1 + off.1));
+                        painter.line_segment([a, b], Stroke::new(1.0, Color32::BLACK));
+                        white.push((a, b));
+                    }
+                    for (a, b) in white {
+                        painter.extend(egui::Shape::dashed_line_with_offset(&[a, b], Stroke::new(1.0, Color32::WHITE), &[4.0], &[4.0], phase + a.x + a.y));
+                    }
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            }
+        }
+    }
+
+    // Gradient line and shape outline while dragging.
+    match &ed.drag {
+        Some(Drag::Gradient { start, current }) => {
+            let (a, b) = (xf.to_screen(start.x, start.y), xf.to_screen(current.x, current.y));
+            painter.line_segment([a, b], Stroke::new(3.0, Color32::from_black_alpha(150)));
+            painter.line_segment([a, b], Stroke::new(1.5, Color32::WHITE));
+            let end = if ed.settings.gradient_to_clear { Color32::TRANSPARENT } else { crate::app::color32(ed.settings.secondary) };
+            painter.circle(a, 6.0, crate::app::color32(ed.settings.primary), Stroke::new(1.5, Color32::WHITE));
+            painter.circle(b, 6.0, end, Stroke::new(1.5, Color32::WHITE));
+            if ed.settings.gradient_kind == crate::app::GradientKind::Radial {
+                painter.circle_stroke(a, a.distance(b), Stroke::new(1.0, Color32::from_white_alpha(120)));
+            }
+        }
+        Some(Drag::Shape { start, current }) => {
+            let r = Rect::from_two_pos(xf.to_screen(start.x, start.y), xf.to_screen(current.x, current.y));
+            let s = &ed.settings;
+            let fill = match s.shape_fill {
+                ShapeFill::None => Color32::TRANSPARENT,
+                _ => crate::app::color32(s.shape_color).gamma_multiply(0.6),
+            };
+            let stroke = if s.shape_stroke { Stroke::new((s.shape_stroke_width * xf.zoom).max(1.0), crate::app::color32(s.shape_stroke_color)) } else { Stroke::new(1.0, theme::ACCENT) };
+            if s.shape_kind == ShapeKind::Ellipse {
+                painter.add(egui::Shape::ellipse_filled(r.center(), r.size() / 2.0, fill));
+                painter.add(egui::Shape::ellipse_stroke(r.center(), r.size() / 2.0, stroke));
+            } else {
+                painter.rect(r, s.shape_radius * xf.zoom, fill, stroke, egui::StrokeKind::Inside);
+            }
+        }
+        _ => {}
     }
 
     // Lasso in progress.
@@ -495,7 +668,7 @@ pub fn show(ui: &mut egui::Ui, tab: &mut Tab, ed: &mut Editor, blocked: bool) {
     }
 
     // Painting a locked layer does nothing: say so where the user is looking.
-    let locked = doc.active_layer().is_some_and(|l| l.locked) && matches!(ed.tool, Tool::Brush | Tool::Eraser | Tool::Fill | Tool::Transform);
+    let locked = doc.active_layer().is_some_and(|l| l.locked) && matches!(ed.tool, Tool::Brush | Tool::Eraser | Tool::Fill | Tool::Gradient | Tool::Transform);
     if let (Some(p), true) = (hover, locked) {
         ctx.set_cursor_icon(egui::CursorIcon::NotAllowed);
         let font = egui::FontId::proportional(12.0);
@@ -516,7 +689,15 @@ pub fn show(ui: &mut egui::Ui, tab: &mut Tab, ed: &mut Editor, blocked: bool) {
             (_, Tool::Move, _) => egui::CursorIcon::Move,
             (_, Tool::Transform, _) => match ed.transform.as_ref().and_then(|t| hit_handle(&t.place, &xf, h)) {
                 Some(Handle::Move) => egui::CursorIcon::Move,
-                Some(Handle::Rotate) => egui::CursorIcon::Alias,
+                Some(Handle::Rotate) => {
+                    // There is no system "rotate" cursor: draw a curved arrow instead.
+                    let font = egui::FontId::proportional(20.0);
+                    for d in [vec2(-1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, -1.0), vec2(0.0, 1.0)] {
+                        painter.text(h + d, egui::Align2::CENTER_CENTER, icon::ARROW_CLOCKWISE, font.clone(), Color32::BLACK);
+                    }
+                    painter.text(h, egui::Align2::CENTER_CENTER, icon::ARROW_CLOCKWISE, font, Color32::WHITE);
+                    egui::CursorIcon::None
+                }
                 Some(Handle::Scale(x, y)) if x != 0 && y != 0 => {
                     if x == y { egui::CursorIcon::ResizeNwSe } else { egui::CursorIcon::ResizeNeSw }
                 }
@@ -529,7 +710,106 @@ pub fn show(ui: &mut egui::Ui, tab: &mut Tab, ed: &mut Editor, blocked: bool) {
         ctx.set_cursor_icon(icon);
     }
 
+    if ed.settings.show_preview {
+        draw_preview(&painter, rect, doc, ed, &ctx, now);
+    }
+
     target_badge(ui, rect, doc, ed);
+    resp
+}
+
+/// Small picture of the final texture (repeated 2×2 when `preview_tiled`) in the canvas corner.
+fn draw_preview(painter: &egui::Painter, rect: Rect, doc: &Document, ed: &mut Editor, ctx: &egui::Context, now: f64) {
+    let refs: Vec<&Layer> = doc.layers.iter().filter(|l| l.visible).collect();
+    let key = layers_key(&refs, doc.width, doc.height);
+    let opts = TextureOptions { wrap_mode: egui::TextureWrapMode::Repeat, ..TextureOptions::LINEAR };
+    let (w, h) = (doc.width, doc.height);
+    // Cheap enough while painting: at most a few times per second.
+    let tex = cached_tex(&mut ed.textures.preview, ctx, "texture-preview", key, now, 0.25, opts, || {
+        let img = composite_layers(w, h, &refs);
+        let s = (256.0 / w.max(h) as f32).min(1.0);
+        if s < 1.0 { imageops::thumbnail(&img, ((w as f32 * s) as u32).max(1), ((h as f32 * s) as u32).max(1)) } else { img }
+    });
+    let side = 190.0;
+    let aspect = w as f32 / h.max(1) as f32;
+    let size = if aspect >= 1.0 { vec2(side, side / aspect) } else { vec2(side * aspect, side) };
+    let frame = Rect::from_min_size(rect.right_bottom() - size - vec2(16.0, 16.0), size).expand(6.0);
+    painter.rect(frame.expand(1.0), 10.0, theme::PANEL, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Outside);
+    let r = frame.shrink(6.0);
+    let checker = ed.textures.checker(ctx, ed.settings.canvas_bg == CanvasBg::CheckerLight);
+    painter.image(checker, r, Rect::from_min_max(Pos2::ZERO, pos2(r.width() / 12.0, r.height() / 12.0)), Color32::WHITE);
+    let n = if ed.settings.preview_tiled { 2.0 } else { 1.0 };
+    painter.image(tex, r, Rect::from_min_max(Pos2::ZERO, pos2(n, n)), Color32::WHITE);
+    painter.text(frame.left_top() + vec2(8.0, -8.0), egui::Align2::LEFT_BOTTOM, if n > 1.0 { "Prévia 2×2" } else { "Prévia" }, egui::FontId::proportional(11.0), theme::TEXT_DIM);
+}
+
+/// Outline of a selection mask as horizontal and vertical segments (document pixels).
+fn selection_edges(m: &GrayImage, b: IRect) -> Vec<[(f32, f32); 2]> {
+    let (w, h) = (m.width() as i32, m.height() as i32);
+    let on = |x: i32, y: i32| x >= 0 && y >= 0 && x < w && y < h && m.get_pixel(x as u32, y as u32).0[0] >= 128;
+    let mut out = Vec::new();
+    for y in b.y..=b.bottom() {
+        let mut run: Option<i32> = None;
+        for x in b.x..=b.right() {
+            let edge = x < b.right() && on(x, y - 1) != on(x, y);
+            match (edge, run) {
+                (true, None) => run = Some(x),
+                (false, Some(s)) => {
+                    out.push([(s as f32, y as f32), (x as f32, y as f32)]);
+                    run = None;
+                }
+                _ => {}
+            }
+        }
+    }
+    for x in b.x..=b.right() {
+        let mut run: Option<i32> = None;
+        for y in b.y..=b.bottom() {
+            let edge = y < b.bottom() && on(x - 1, y) != on(x, y);
+            match (edge, run) {
+                (true, None) => run = Some(y),
+                (false, Some(s)) => {
+                    out.push([(x as f32, s as f32), (x as f32, y as f32)]);
+                    run = None;
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn dashed_ellipse(painter: &egui::Painter, r: Rect, t: f64) {
+    let n = 72;
+    let pts: Vec<Pos2> = (0..=n)
+        .map(|i| {
+            let a = i as f32 / n as f32 * std::f32::consts::TAU;
+            r.center() + vec2(a.cos() * r.width() / 2.0, a.sin() * r.height() / 2.0)
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts.clone(), Stroke::new(1.0, Color32::BLACK)));
+    painter.extend(egui::Shape::dashed_line_with_offset(&pts, Stroke::new(1.0, Color32::WHITE), &[5.0], &[5.0], (t * 20.0) as f32 % 10.0));
+}
+
+/// Anti-aliased ellipse inside `r`, as a document-size mask.
+pub fn ellipse_mask(w: u32, h: u32, r: IRect) -> Option<GrayImage> {
+    let c = r.intersect(&IRect::new(0, 0, w as i32, h as i32));
+    if c.is_empty() || r.w < 1 || r.h < 1 {
+        return None;
+    }
+    let (cx, cy) = (r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0);
+    let (rx, ry) = (r.w as f32 / 2.0, r.h as f32 / 2.0);
+    let mut m = GrayImage::new(w, h);
+    for y in c.y..c.bottom() {
+        for x in c.x..c.right() {
+            let (px, py) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+            let k = ((px / rx).powi(2) + (py / ry).powi(2)).sqrt();
+            let d = (k - 1.0) * rx.min(ry);
+            let v = (0.5 - d).clamp(0.0, 1.0);
+            m.put_pixel(x as u32, y as u32, image::Luma([(v * 255.0).round() as u8]));
+        }
+    }
+    Some(m)
 }
 
 /// Pill at the top-left of the canvas saying what the brush is painting into.
@@ -819,6 +1099,19 @@ pub fn commit_transform(doc: &mut Document, ed: &mut Editor) {
     doc.checkpoint("Transformar");
     let l = &mut doc.layers[i];
     let place = t.place;
+    // A shape is drawn again at its new size (sharp edges, same border width).
+    if l.shape.is_some() && t.crop == FULL && place.angle.abs() < 1e-4 {
+        let (w, h) = (place.w.round().max(1.0) as u32, place.h.round().max(1.0) as u32);
+        l.redraw_shape(w, h);
+        l.x = (place.cx - w as f32 / 2.0).round() as i32;
+        l.y = (place.cy - h as f32 / 2.0).round() as i32;
+        if ed.tool == Tool::Transform {
+            ed.transform = Some(TransformState::new(l.id, Placement::from_rect(l.rect())));
+        }
+        return;
+    }
+    // Rotated or cropped: from now on it is an ordinary image.
+    l.shape = None;
     if t.crop == FULL {
         let (img, x, y) = transform::render_rgba(&l.image, &place);
         l.map_all(|_| img.clone(), |m| transform::render_gray(m, &place));
@@ -1001,8 +1294,34 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
 
     match ed.tool {
         Tool::Move => {
-            if pressed && ed.drag.is_none() {
-                if let Some(p) = origin {
+            // Pressing inside the selection drags those pixels of the active layer.
+            let in_sel = |p: Pos2| doc.selection.as_ref().is_some_and(|s| s.weight(p.x.floor() as i32, p.y.floor() as i32) > 0.0);
+            let movable = ed.target == Target::Pixels && doc.active_layer().is_some_and(|l| l.visible && !l.locked);
+            if pressed && ed.drag.is_none() && movable && !shift && !ctrl && origin.is_some_and(in_sel) {
+                ed.drag = Some(Drag::Float { grab: origin.unwrap(), lifted: false });
+            }
+            if let (Some(Drag::Float { grab, lifted }), Some(p)) = (&mut ed.drag, pointer) {
+                let (mut dx, mut dy) = ((p.x - grab.x).round() as i32, (p.y - grab.y).round() as i32);
+                if shift {
+                    if dx.abs() > dy.abs() { dy = 0 } else { dx = 0 }
+                }
+                if !*lifted && (dx != 0 || dy != 0) {
+                    *lifted = true;
+                    ed.floating = lift_selection(doc);
+                }
+                if let Some(f) = &mut ed.floating {
+                    f.dx = dx;
+                    f.dy = dy;
+                }
+            }
+            if !primary_down && matches!(ed.drag, Some(Drag::Float { .. })) {
+                ed.drag = None;
+                if let Some(f) = ed.floating.take() {
+                    drop_floating(doc, f);
+                }
+            }
+            if pressed && ed.drag.is_none()
+                && let Some(p) = origin {
                     // A transparent spot inside a selected layer's box still grabs that layer.
                     let inside_selected = || {
                         doc.selected_indices().into_iter().rev().find(|&i| {
@@ -1037,7 +1356,6 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
                         _ => ed.drag = Some(Drag::Marquee { start: p, current: p }),
                     }
                 }
-            }
             if let (Some(Drag::Marquee { current, .. }), Some(p)) = (&mut ed.drag, pointer) {
                 *current = p;
             }
@@ -1060,7 +1378,7 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
                     let others: Vec<IRect> = doc.layers.iter().enumerate().filter(|(i, l)| !layers.contains(i) && l.visible).map(|(_, l)| l.rect()).collect();
                     let targets = snap_targets(doc, layers, &settings);
                     if !targets.is_empty() {
-                        let (x, y) = atlas::snap(want, &targets, (settings.snap_distance / xf.zoom).ceil() as i32);
+                        let (x, y) = atlas::snap(want, &targets, (Settings::SNAP_DISTANCE / xf.zoom).ceil() as i32);
                         want.x = x;
                         want.y = y;
                     }
@@ -1109,8 +1427,8 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
         }
 
         Tool::Transform => {
-            if pressed && ed.drag.is_none() {
-                if let (Some(t), Some(p), Some(s)) = (ed.transform.clone(), origin, ctx.input(|i| i.pointer.press_origin())) {
+            if pressed && ed.drag.is_none()
+                && let (Some(t), Some(p), Some(s)) = (ed.transform.clone(), origin, ctx.input(|i| i.pointer.press_origin())) {
                     let handle = hit_handle(&t.place, xf, s);
                     // A click on another layer's pixels picks that layer (like auto-select), unless it
                     // is on a handle, on the visible pixels of this layer, or right next to the box.
@@ -1133,7 +1451,6 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
                         ed.drag = Some(Drag::Transform { handle: h, grab: p, start: t.place, crop: t.crop });
                     }
                 }
-            }
             if let (Some(Drag::Transform { handle, grab, start, crop }), Some(p), Some(t)) = (&ed.drag, pointer, &ed.transform) {
                 // The chain button keeps the proportion on corners; Shift does it anywhere.
                 let corner = matches!(handle, Handle::Scale(x, y) if *x != 0 && *y != 0);
@@ -1144,7 +1461,7 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
                 let skip: Vec<usize> = doc.layers.iter().position(|l| l.id == t.layer_id).into_iter().collect();
                 let targets = snap_targets(doc, &skip, &settings);
                 if !targets.is_empty() && place.is_axis_aligned() {
-                    let thr = settings.snap_distance / xf.zoom;
+                    let thr = Settings::SNAP_DISTANCE / xf.zoom;
                     match *handle {
                         Handle::Move => {
                             let b = place.bounds();
@@ -1179,30 +1496,27 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
         Tool::Brush | Tool::Eraser => {
             let erase = ed.tool == Tool::Eraser;
             let brush = settings.brush();
-            if pressed && ed.drag.is_none() {
-                if let Some(p) = origin {
-                    if doc.active_layer().is_some_and(|l| !l.locked) {
+            if pressed && ed.drag.is_none()
+                && let Some(p) = origin
+                    && doc.active_layer().is_some_and(|l| !l.locked) {
                         doc.checkpoint(if ed.target != Target::Pixels { "Pintar máscara" } else if erase { "Apagar" } else { "Pintar" });
                         stroke(doc, ed.target, &brush, settings.primary, erase, &[(p.x, p.y)]);
                         ed.drag = Some(Drag::Paint { last: (p.x, p.y) });
                     }
-                }
-            }
-            if let (Some(Drag::Paint { last }), Some(p)) = (&mut ed.drag, pointer) {
-                if (p.x, p.y) != *last {
+            if let (Some(Drag::Paint { last }), Some(p)) = (&mut ed.drag, pointer)
+                && (p.x, p.y) != *last {
                     let pts = brush.stroke_points(*last, (p.x, p.y));
                     stroke(doc, ed.target, &brush, settings.primary, erase, &pts);
                     *last = (p.x, p.y);
                 }
-            }
             if !primary_down && matches!(ed.drag, Some(Drag::Paint { .. })) {
                 ed.drag = None;
             }
         }
 
         Tool::Fill => {
-            if resp.clicked_by(egui::PointerButton::Primary) {
-                if let Some(p) = pointer {
+            if resp.clicked_by(egui::PointerButton::Primary)
+                && let Some(p) = pointer {
                     let sel = doc.selection.clone();
                     let target = ed.target;
                     if let Some(l) = doc.active_layer().filter(|l| !l.locked) {
@@ -1212,7 +1526,8 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
                             let l = doc.active_layer_mut().unwrap();
                             let w = layer_weight(&sel, l.x, l.y);
                             if target == Target::Pixels {
-                                paint::flood_fill(l.image_mut(), lx as u32, ly as u32, settings.primary, settings.fill_tolerance, &w);
+                                let keep = l.alpha_locked;
+                                with_alpha_lock(l.image_mut(), keep, |img| paint::flood_fill(img, lx as u32, ly as u32, settings.primary, settings.fill_tolerance, &w));
                             } else if let Some(m) = l.target_mask_mut(target) {
                                 // On a mask the bucket fills the selection (or everything) with the colour's brightness.
                                 let v = luminance(settings.primary) as f32;
@@ -1225,92 +1540,267 @@ fn run_tool(ctx: &egui::Context, resp: &egui::Response, doc: &mut Document, ed: 
                         }
                     }
                 }
-            }
         }
 
         Tool::Eyedropper => {
-            if resp.clicked_by(egui::PointerButton::Primary) || (primary_down && resp.dragged()) {
-                if let Some(p) = pointer {
+            if (resp.clicked_by(egui::PointerButton::Primary) || (primary_down && resp.dragged()))
+                && let Some(p) = pointer {
                     let (x, y) = (p.x.floor() as i32, p.y.floor() as i32);
                     if x >= 0 && y >= 0 && x < doc.width as i32 && y < doc.height as i32 {
                         let c = doc.composite().get_pixel(x as u32, y as u32).0;
                         ed.settings.primary = [c[0], c[1], c[2], 255];
                     }
                 }
-            }
         }
 
         Tool::Select => {
             let at = |p: Pos2| (p.x.round() as i32, p.y.round() as i32);
-            if resp.drag_started_by(egui::PointerButton::Primary) {
-                if let Some(p) = origin {
-                    ed.drag = Some(Drag::Select { start: at(p), current: at(p), mode: sel_mode(ctx) });
-                }
-            }
-            if let (Some(Drag::Select { current, .. }), Some(p)) = (&mut ed.drag, pointer) {
-                *current = at(p);
-            }
-            if !primary_down {
-                if let Some(Drag::Select { start, current, mode }) = ed.drag.take() {
-                    let r = IRect::from_points(start, current);
-                    if let Some(s) = Selection::rect(doc.width, doc.height, r) {
-                        select_or_mask(doc, ed.target, settings.sel_to_mask, (*s.mask).clone(), mode);
+            let shape = settings.sel_shape;
+            match shape {
+                SelShape::Rect | SelShape::Ellipse => {
+                    if resp.drag_started_by(egui::PointerButton::Primary)
+                        && let Some(p) = origin {
+                            ed.drag = Some(Drag::Select { start: at(p), current: at(p), mode: sel_mode(ctx) });
+                        }
+                    if let (Some(Drag::Select { current, .. }), Some(p)) = (&mut ed.drag, pointer) {
+                        *current = at(p);
                     }
-                } else if resp.clicked_by(egui::PointerButton::Primary) && doc.selection.is_some() {
-                    doc.checkpoint("Desmarcar");
-                    doc.selection = None;
+                    if !primary_down {
+                        if let Some(Drag::Select { start, current, mode }) = ed.drag.take() {
+                            let r = IRect::from_points(start, current);
+                            let m = if shape == SelShape::Rect { Selection::rect(doc.width, doc.height, r).map(|s| (*s.mask).clone()) } else { ellipse_mask(doc.width, doc.height, r) };
+                            if let Some(m) = m {
+                                select_or_mask(doc, ed.target, settings.sel_to_mask, m, mode);
+                            }
+                        } else if resp.clicked_by(egui::PointerButton::Primary) && doc.selection.is_some() {
+                            doc.checkpoint("Desmarcar");
+                            doc.selection = None;
+                        }
+                    }
+                }
+                SelShape::Lasso => {
+                    let screen = resp.interact_pointer_pos();
+                    if resp.drag_started_by(egui::PointerButton::Primary) {
+                        ed.lasso.clear();
+                        ed.lasso_mode = sel_mode(ctx);
+                        if let Some(p) = origin {
+                            ed.lasso.push(p);
+                        }
+                        ed.drag = Some(Drag::Lasso);
+                    }
+                    if let (Some(Drag::Lasso), Some(p), Some(s)) = (&ed.drag, pointer, screen)
+                        && ed.lasso.last().is_none_or(|l| xf.to_screen(l.x, l.y).distance(s) > 3.0) {
+                            ed.lasso.push(p);
+                        }
+                    if !primary_down {
+                        if matches!(ed.drag, Some(Drag::Lasso)) {
+                            ed.drag = None;
+                            let pts: Vec<(f32, f32)> = ed.lasso.drain(..).map(|p| (p.x, p.y)).collect();
+                            if pts.len() >= 3 {
+                                let m = transform::fill_polygon(doc.width, doc.height, &pts);
+                                select_or_mask(doc, ed.target, settings.sel_to_mask, m, ed.lasso_mode);
+                            }
+                        } else if resp.clicked_by(egui::PointerButton::Primary) && doc.selection.is_some() {
+                            doc.checkpoint("Desmarcar");
+                            doc.selection = None;
+                        }
+                    }
+                }
+                SelShape::Polygon => {
+                    let screen = resp.interact_pointer_pos();
+                    let mut close = false;
+                    if resp.double_clicked() && ed.lasso.len() >= 3 {
+                        close = true;
+                    } else if resp.clicked_by(egui::PointerButton::Primary)
+                        && let (Some(p), Some(s)) = (pointer, screen) {
+                            let first = ed.lasso.first().map(|f| xf.to_screen(f.x, f.y));
+                            if ed.lasso.len() >= 3 && first.is_some_and(|f| f.distance(s) < 10.0) {
+                                close = true;
+                            } else {
+                                if ed.lasso.is_empty() {
+                                    ed.lasso_mode = sel_mode(ctx);
+                                }
+                                ed.lasso.push(p);
+                            }
+                        }
+                    if !ed.lasso.is_empty() && !ctx.egui_wants_keyboard_input() {
+                        let (enter, esc, back) = ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::Backspace)));
+                        if enter {
+                            close = true;
+                        } else if esc {
+                            ed.lasso.clear();
+                        } else if back {
+                            ed.lasso.pop();
+                        }
+                    }
+                    if close {
+                        let pts: Vec<(f32, f32)> = ed.lasso.drain(..).map(|p| (p.x, p.y)).collect();
+                        if pts.len() >= 3 {
+                            let m = transform::fill_polygon(doc.width, doc.height, &pts);
+                            select_or_mask(doc, ed.target, settings.sel_to_mask, m, ed.lasso_mode);
+                        }
+                    }
                 }
             }
         }
 
-        Tool::Lasso => {
-            let screen = resp.interact_pointer_pos();
-            let mut close = false;
-            if resp.double_clicked() && ed.lasso.len() >= 3 {
-                close = true;
-            } else if resp.clicked_by(egui::PointerButton::Primary) {
-                if let (Some(p), Some(s)) = (pointer, screen) {
-                    let first = ed.lasso.first().map(|f| xf.to_screen(f.x, f.y));
-                    if ed.lasso.len() >= 3 && first.is_some_and(|f| f.distance(s) < 10.0) {
-                        close = true;
-                    } else {
-                        if ed.lasso.is_empty() {
-                            ed.lasso_mode = sel_mode(ctx);
-                        }
-                        ed.lasso.push(p);
+        Tool::Gradient => {
+            if resp.drag_started_by(egui::PointerButton::Primary) && doc.active_layer().is_some_and(|l| !l.locked)
+                && let Some(p) = origin {
+                    ed.drag = Some(Drag::Gradient { start: p, current: p });
+                }
+            if let (Some(Drag::Gradient { start, current }), Some(p)) = (&mut ed.drag, pointer) {
+                *current = if shift { snap_45(*start, p) } else { p };
+            }
+            if !primary_down
+                && let Some(Drag::Gradient { start, current }) = ed.drag.take()
+                    && start.distance(current) >= 1.0 {
+                        apply_gradient(doc, ed.target, &settings, start, current);
+                    }
+        }
+
+        Tool::Shape => {
+            if resp.drag_started_by(egui::PointerButton::Primary)
+                && let Some(p) = origin {
+                    let p = p.round();
+                    ed.drag = Some(Drag::Shape { start: p, current: p });
+                }
+            if let (Some(Drag::Shape { start, current }), Some(p)) = (&mut ed.drag, pointer) {
+                let mut q = p.round();
+                if shift {
+                    // Square / circle.
+                    let d = (q.x - start.x).abs().max((q.y - start.y).abs());
+                    q = pos2(start.x + d * (q.x - start.x).signum(), start.y + d * (q.y - start.y).signum());
+                }
+                *current = q;
+            }
+            if !primary_down
+                && let Some(Drag::Shape { start, current }) = ed.drag.take() {
+                    let r = IRect::from_points((start.x as i32, start.y as i32), (current.x as i32, current.y as i32));
+                    if r.w >= 2 && r.h >= 2 {
+                        add_shape_layer(doc, &settings, r);
                     }
                 }
-            } else if resp.dragged_by(egui::PointerButton::Primary) {
-                // Dragging draws freehand.
-                if let (Some(p), Some(s)) = (pointer, screen) {
-                    if ed.lasso.is_empty() {
-                        ed.lasso_mode = sel_mode(ctx);
-                    }
-                    if ed.lasso.last().is_none_or(|l| xf.to_screen(l.x, l.y).distance(s) > 4.0) {
-                        ed.lasso.push(p);
-                    }
-                }
-            }
-            if !ed.lasso.is_empty() && !ctx.egui_wants_keyboard_input() {
-                let (enter, esc, back) = ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::Backspace)));
-                if enter {
-                    close = true;
-                } else if esc {
-                    ed.lasso.clear();
-                } else if back {
-                    ed.lasso.pop();
-                }
-            }
-            if close {
-                let pts: Vec<(f32, f32)> = ed.lasso.drain(..).map(|p| (p.x, p.y)).collect();
-                if pts.len() >= 3 {
-                    let m = transform::fill_polygon(doc.width, doc.height, &pts);
-                    select_or_mask(doc, ed.target, settings.sel_to_mask, m, ed.lasso_mode);
-                }
-            }
         }
 
         Tool::Hand => {}
+    }
+}
+
+/// Shift-constrained end point: multiples of 45°.
+fn snap_45(a: Pos2, b: Pos2) -> Pos2 {
+    let d = b - a;
+    let step = std::f32::consts::FRAC_PI_4;
+    let ang = (d.y.atan2(d.x) / step).round() * step;
+    a + vec2(ang.cos(), ang.sin()) * d.length()
+}
+
+fn apply_gradient(doc: &mut Document, target: Target, s: &Settings, a: Pos2, b: Pos2) {
+    if doc.active_layer().is_none_or(|l| l.locked) {
+        return;
+    }
+    let sel = doc.selection.clone();
+    doc.checkpoint("Degradê");
+    let l = doc.active_layer_mut().unwrap();
+    let (lx, ly) = (l.x as f32, l.y as f32);
+    let w = layer_weight(&sel, l.x, l.y);
+    let c1 = if s.gradient_to_clear { [s.primary[0], s.primary[1], s.primary[2], 0] } else { s.secondary };
+    let g = paint::Gradient { a: (a.x - lx, a.y - ly), b: (b.x - lx, b.y - ly), radial: s.gradient_kind == crate::app::GradientKind::Radial, c0: s.primary, c1 };
+    if target == Target::Pixels {
+        let keep = l.alpha_locked;
+        with_alpha_lock(l.image_mut(), keep, |img| g.apply_rgba(img, &w));
+    } else if let Some(m) = l.target_mask_mut(target) {
+        g.apply_gray(m, &w);
+    }
+    l.touch();
+}
+
+/// Draws the shape into a new layer of its own.
+fn add_shape_layer(doc: &mut Document, s: &Settings, r: IRect) {
+    let Some(st) = s.shape_style() else { return };
+    let img = paint::render_shape(r.w as u32, r.h as u32, &st);
+    doc.checkpoint("Forma");
+    let mut l = Layer::new(doc.next_layer_name("Forma"), img);
+    l.x = r.x;
+    l.y = r.y;
+    l.shape = Some(st);
+    doc.add_layer(l);
+    doc.selected.clear();
+}
+
+/// Takes the selected pixels out of the active layer (they float while being moved).
+fn lift_selection(doc: &mut Document) -> Option<Floating> {
+    let sel = doc.selection.clone()?;
+    let l = doc.active_layer()?;
+    let r = sel.bounds.intersect(&l.rect());
+    if r.is_empty() {
+        return None;
+    }
+    let mut img = RgbaImage::new(r.w as u32, r.h as u32);
+    for (x, y, p) in img.enumerate_pixels_mut() {
+        let (dx, dy) = (r.x + x as i32, r.y + y as i32);
+        let mut px = l.image.get_pixel((dx - l.x) as u32, (dy - l.y) as u32).0;
+        px[3] = (px[3] as f32 * sel.weight(dx, dy)).round() as u8;
+        *p = image::Rgba(px);
+    }
+    let id = l.id;
+    doc.checkpoint("Mover seleção");
+    crate::app::clear_selection_pixels(doc);
+    Some(Floating { layer_id: id, img, x: r.x, y: r.y, dx: 0, dy: 0, tex: None })
+}
+
+/// Puts the moved pixels back into their layer (growing it when they went past its border)
+/// and moves the selection with them.
+fn drop_floating(doc: &mut Document, f: Floating) {
+    let Some(i) = doc.layers.iter().position(|l| l.id == f.layer_id) else { return };
+    let dest = IRect::new(f.x + f.dx, f.y + f.dy, f.img.width() as i32, f.img.height() as i32);
+    let l = &mut doc.layers[i];
+    let need = l.rect().union(&dest);
+    if need != l.rect() {
+        let (ox, oy) = ((l.x - need.x) as i64, (l.y - need.y) as i64);
+        let (nw, nh) = (need.w as u32, need.h as u32);
+        let mut img = RgbaImage::new(nw, nh);
+        imageops::replace(&mut img, &*l.image, ox, oy);
+        l.image = std::sync::Arc::new(img);
+        // Masks grow too: the new area of the layer mask is visible, adjustments do not reach it.
+        if let Some(m) = &l.mask {
+            let mut g = GrayImage::from_pixel(nw, nh, image::Luma([255]));
+            imageops::replace(&mut g, &**m, ox, oy);
+            l.mask = Some(std::sync::Arc::new(g));
+        }
+        for a in &mut l.adjustments {
+            if let Some(m) = &a.mask {
+                let mut g = GrayImage::new(nw, nh);
+                imageops::replace(&mut g, &**m, ox, oy);
+                a.mask = Some(std::sync::Arc::new(g));
+            }
+        }
+        l.x = need.x;
+        l.y = need.y;
+    }
+    let (lx, ly) = (l.x, l.y);
+    let img = l.image_mut();
+    for (x, y, p) in f.img.enumerate_pixels() {
+        let (tx, ty) = (dest.x + x as i32 - lx, dest.y + y as i32 - ly);
+        let d = img.get_pixel_mut(tx as u32, ty as u32);
+        let mut c = d.0;
+        let s = p.0;
+        let sa = s[3] as f32 / 255.0;
+        if sa > 0.0 {
+            let da = c[3] as f32 / 255.0;
+            let oa = sa + da * (1.0 - sa);
+            for k in 0..3 {
+                c[k] = ((s[k] as f32 * sa + c[k] as f32 * da * (1.0 - sa)) / oa.max(1e-6)).round() as u8;
+            }
+            c[3] = (oa * 255.0).round() as u8;
+            d.0 = c;
+        }
+    }
+    l.touch();
+    if let Some(sel) = &doc.selection {
+        let mut m = GrayImage::new(doc.width, doc.height);
+        imageops::replace(&mut m, &*sel.mask, f.dx as i64, f.dy as i64);
+        doc.selection = Selection::from_mask(m);
     }
 }
 
@@ -1324,11 +1814,30 @@ fn stroke(doc: &mut Document, target: Target, brush: &paint::Brush, color: [u8; 
     let Some(l) = doc.active_layer_mut() else { return };
     let (lx, ly) = (l.x, l.y);
     let w = layer_weight(&sel, lx, ly);
+    let keep_alpha = l.alpha_locked;
     let mut changed: Option<IRect> = None;
     for &(x, y) in pts {
         let (cx, cy) = (x - lx as f32, y - ly as f32);
         let r = match l.target_mask_mut(target) {
             Some(m) => brush.stamp_gray(m, cx, cy, if erase { 0 } else { luminance(color) }, &w),
+            None if keep_alpha => {
+                // Transparency locked: only the colour of the pixels changes.
+                let img = l.image_mut();
+                let (iw, ih) = (img.width() as i32, img.height() as i32);
+                let rad = brush.size / 2.0 + 2.0;
+                let (x0, x1) = (((cx - rad).floor() as i32).clamp(0, iw), ((cx + rad).ceil() as i32).clamp(0, iw));
+                let (y0, y1) = (((cy - rad).floor() as i32).clamp(0, ih), ((cy + rad).ceil() as i32).clamp(0, ih));
+                let saved: Vec<u8> = (y0..y1).flat_map(|py| (x0..x1).map(move |px| (px, py))).map(|(px, py)| img.get_pixel(px as u32, py as u32).0[3]).collect();
+                let r = brush.stamp_rgba(img, cx, cy, color, erase, &w);
+                let mut k = 0;
+                for py in y0..y1 {
+                    for px in x0..x1 {
+                        img.get_pixel_mut(px as u32, py as u32).0[3] = saved[k];
+                        k += 1;
+                    }
+                }
+                r
+            }
             None => brush.stamp_rgba(l.image_mut(), cx, cy, color, erase, &w),
         };
         changed = Some(changed.map_or(r, |c| c.union(&r)));

@@ -68,26 +68,28 @@ pub enum Tool {
     Move,
     Transform,
     Select,
-    Lasso,
     Brush,
     Eraser,
     Fill,
+    Gradient,
+    Shape,
     Eyedropper,
     Hand,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 9] = [Tool::Move, Tool::Transform, Tool::Select, Tool::Lasso, Tool::Brush, Tool::Eraser, Tool::Fill, Tool::Eyedropper, Tool::Hand];
+    pub const ALL: [Tool; 10] = [Tool::Move, Tool::Transform, Tool::Select, Tool::Brush, Tool::Eraser, Tool::Fill, Tool::Gradient, Tool::Shape, Tool::Eyedropper, Tool::Hand];
 
     pub fn icon(self) -> &'static str {
         match self {
             Tool::Move => icon::ARROWS_OUT_CARDINAL,
             Tool::Transform => icon::BOUNDING_BOX,
             Tool::Select => icon::SELECTION,
-            Tool::Lasso => icon::POLYGON,
             Tool::Brush => icon::PAINT_BRUSH,
             Tool::Eraser => icon::ERASER,
             Tool::Fill => icon::PAINT_BUCKET,
+            Tool::Gradient => icon::GRADIENT,
+            Tool::Shape => icon::SHAPES,
             Tool::Eyedropper => icon::EYEDROPPER,
             Tool::Hand => icon::HAND,
         }
@@ -95,13 +97,14 @@ impl Tool {
 
     pub fn name(self) -> &'static str {
         match self {
-            Tool::Move => "Mover (Shift+clique ou arraste no vazio para selecionar várias)",
+            Tool::Move => "Mover (Shift+clique ou arraste no vazio para selecionar várias; dentro de uma seleção move só aqueles pixels)",
             Tool::Transform => "Transformar: escala e rotação (Shift = proporção, Ctrl/Alt = do centro)",
-            Tool::Select => "Seleção retangular (Shift soma, Alt subtrai)",
-            Tool::Lasso => "Laço poligonal: clique os pontos, feche no primeiro ou Enter",
+            Tool::Select => "Seleção: retângulo, elipse, laço ou poligonal (Shift soma, Alt subtrai)",
             Tool::Brush => "Pincel",
             Tool::Eraser => "Borracha",
             Tool::Fill => "Balde de tinta",
+            Tool::Gradient => "Degradê: arraste para desenhar (Shift = ângulos de 45°)",
+            Tool::Shape => "Formas: retângulo e elipse com preenchimento e borda (Shift = proporção)",
             Tool::Eyedropper => "Conta-gotas",
             Tool::Hand => "Mão (navegar)",
         }
@@ -113,10 +116,11 @@ impl Tool {
             Tool::Move => "Mover",
             Tool::Transform => "Transformar",
             Tool::Select => "Seleção",
-            Tool::Lasso => "Laço poligonal",
             Tool::Brush => "Pincel",
             Tool::Eraser => "Borracha",
             Tool::Fill => "Balde",
+            Tool::Gradient => "Degradê",
+            Tool::Shape => "Formas",
             Tool::Eyedropper => "Conta-gotas",
             Tool::Hand => "Mão",
         }
@@ -127,14 +131,82 @@ impl Tool {
             Tool::Move => Key::V,
             Tool::Transform => Key::T,
             Tool::Select => Key::M,
-            Tool::Lasso => Key::L,
             Tool::Brush => Key::B,
             Tool::Eraser => Key::E,
             Tool::Fill => Key::G,
+            Tool::Gradient => Key::D,
+            Tool::Shape => Key::U,
             Tool::Eyedropper => Key::I,
             Tool::Hand => Key::H,
         }
     }
+}
+
+/// Shape of the selection tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SelShape {
+    Rect,
+    Ellipse,
+    /// Freehand: drag around the area.
+    Lasso,
+    /// Click the corners.
+    Polygon,
+}
+
+impl SelShape {
+    pub const ALL: [SelShape; 4] = [SelShape::Rect, SelShape::Ellipse, SelShape::Lasso, SelShape::Polygon];
+    pub fn icon(self) -> &'static str {
+        match self {
+            SelShape::Rect => icon::SELECTION,
+            SelShape::Ellipse => icon::CIRCLE_DASHED,
+            SelShape::Lasso => icon::LASSO,
+            SelShape::Polygon => icon::POLYGON,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            SelShape::Rect => "Retângulo",
+            SelShape::Ellipse => "Elipse",
+            SelShape::Lasso => "Laço",
+            SelShape::Polygon => "Poligonal",
+        }
+    }
+    pub fn tip(self) -> &'static str {
+        match self {
+            SelShape::Rect => "Arraste um retângulo",
+            SelShape::Ellipse => "Arraste uma elipse",
+            SelShape::Lasso => "Arraste à mão livre em volta da área",
+            SelShape::Polygon => "Clique os cantos; feche no 1º ponto, com duplo clique ou Enter",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GradientKind {
+    Linear,
+    Radial,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShapeKind {
+    Rect,
+    Ellipse,
+}
+
+/// How a shape is filled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShapeFill {
+    None,
+    Solid,
+    /// From the fill colour (top) to the second fill colour (bottom).
+    Gradient,
+}
+
+/// Saved adjustments, reusable in any document.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AdjPreset {
+    pub name: String,
+    pub items: Vec<(String, crate::ops::adjust::Adjustments)>,
 }
 
 /// Settings remembered between sessions.
@@ -143,7 +215,6 @@ impl Tool {
 pub struct Settings {
     pub snap: bool,
     pub no_overlap: bool,
-    pub snap_distance: f32,
     pub atlas_padding: u32,
     pub atlas_power_of_two: bool,
     pub tile_preview: bool,
@@ -176,6 +247,24 @@ pub struct Settings {
     pub brush_flow: f32,
     pub primary: [u8; 4],
     pub secondary: [u8; 4],
+    pub sel_shape: SelShape,
+    pub gradient_kind: GradientKind,
+    /// The gradient goes from the primary colour to transparent instead of the secondary colour.
+    pub gradient_to_clear: bool,
+    pub shape_kind: ShapeKind,
+    pub shape_fill: ShapeFill,
+    pub shape_color: [u8; 4],
+    pub shape_color2: [u8; 4],
+    pub shape_stroke: bool,
+    pub shape_stroke_color: [u8; 4],
+    pub shape_stroke_width: f32,
+    pub shape_radius: f32,
+    /// Hide what lies outside the canvas (layers sticking out).
+    pub clip_outside: bool,
+    /// Small preview of the final texture in a corner of the canvas.
+    pub show_preview: bool,
+    pub preview_tiled: bool,
+    pub presets: Vec<AdjPreset>,
 }
 
 impl Default for Settings {
@@ -184,7 +273,6 @@ impl Default for Settings {
         Self {
             snap: true,
             no_overlap: false,
-            snap_distance: 10.0,
             atlas_padding: 0,
             atlas_power_of_two: true,
             tile_preview: false,
@@ -210,11 +298,61 @@ impl Default for Settings {
             brush_flow: b.flow,
             primary: [255, 255, 255, 255],
             secondary: [0, 0, 0, 255],
+            sel_shape: SelShape::Rect,
+            gradient_kind: GradientKind::Linear,
+            gradient_to_clear: false,
+            shape_kind: ShapeKind::Rect,
+            shape_fill: ShapeFill::Solid,
+            shape_color: [139, 108, 255, 255],
+            shape_color2: [58, 134, 255, 255],
+            shape_stroke: false,
+            shape_stroke_color: [255, 255, 255, 255],
+            shape_stroke_width: 4.0,
+            shape_radius: 0.0,
+            clip_outside: false,
+            show_preview: false,
+            preview_tiled: true,
+            presets: Vec::new(),
         }
     }
 }
 
 impl Settings {
+    /// Snap distance in screen pixels.
+    pub const SNAP_DISTANCE: f32 = 8.0;
+
+    /// The shape the shape tool draws with the current options (None: no fill and no border).
+    pub fn shape_style(&self) -> Option<crate::ops::paint::ShapeStyle> {
+        let fill = match self.shape_fill {
+            ShapeFill::None => None,
+            ShapeFill::Solid => Some((self.shape_color, self.shape_color)),
+            ShapeFill::Gradient => Some((self.shape_color, self.shape_color2)),
+        };
+        let stroke = self.shape_stroke.then_some((self.shape_stroke_color, self.shape_stroke_width));
+        (fill.is_some() || stroke.is_some()).then_some(crate::ops::paint::ShapeStyle { ellipse: self.shape_kind == ShapeKind::Ellipse, radius: self.shape_radius, fill, stroke })
+    }
+
+    /// Puts the options of an existing shape in the shape tool (to edit it).
+    pub fn load_shape(&mut self, st: &crate::ops::paint::ShapeStyle) {
+        self.shape_kind = if st.ellipse { ShapeKind::Ellipse } else { ShapeKind::Rect };
+        self.shape_radius = st.radius;
+        match st.fill {
+            None => self.shape_fill = ShapeFill::None,
+            Some((a, b)) => {
+                self.shape_fill = if a == b { ShapeFill::Solid } else { ShapeFill::Gradient };
+                self.shape_color = a;
+                if a != b {
+                    self.shape_color2 = b;
+                }
+            }
+        }
+        self.shape_stroke = st.stroke.is_some();
+        if let Some((c, w)) = st.stroke {
+            self.shape_stroke_color = c;
+            self.shape_stroke_width = w;
+        }
+    }
+
     pub fn brush(&self) -> Brush {
         Brush { size: self.brush_size, hardness: self.brush_hardness, flow: self.brush_flow }
     }
@@ -268,6 +406,18 @@ pub struct Editor {
     pub clip: Option<(RgbaImage, i32, i32)>,
     /// Counts mouse presses: edits within one press (a slider drag) merge into one undo step.
     pub gesture: u64,
+    /// Layers whose adjustments are folded away in the layers panel.
+    pub collapsed: std::collections::HashSet<u64>,
+    /// Selected pixels being dragged by the move tool.
+    pub floating: Option<canvas::Floating>,
+    /// Outline of the current selection (cached per selection mask).
+    pub sel_edges: Option<(usize, Vec<canvas::Segment>)>,
+    /// An adjustment whose "save as preset" button was clicked this frame.
+    pub pending_preset: Option<u64>,
+    /// The presets popup of the layers panel is open.
+    pub presets_open: bool,
+    /// Shape layer whose style was last loaded into the shape tool options.
+    pub shape_synced: Option<u64>,
 }
 
 impl Editor {
@@ -288,6 +438,12 @@ impl Editor {
             renaming: None,
             clip: None,
             gesture: 0,
+            collapsed: Default::default(),
+            floating: None,
+            sel_edges: None,
+            pending_preset: None,
+            presets_open: false,
+            shape_synced: None,
         }
     }
 }
@@ -433,6 +589,7 @@ impl TexFlowApp {
 
     /// Exports the flattened document, or only the active layer.
     pub fn export(&mut self, only_layer: bool) {
+        self.settle();
         let Some(tab) = self.tabs.get(self.active) else { return };
         let doc = &tab.doc;
         let (img, name) = if only_layer {
@@ -442,6 +599,7 @@ impl TexFlowApp {
                     let mut local = l.clone();
                     local.x = 0;
                     local.y = 0;
+                    local.blend = crate::doc::BlendMode::Normal;
                     (crate::doc::composite_layers(l.width(), l.height(), &[&local]), l.name.clone())
                 }
                 None => return,
@@ -449,6 +607,49 @@ impl TexFlowApp {
         } else {
             (doc.composite(), doc.name.clone())
         };
+        self.export_image(&img, &name);
+    }
+
+    /// What is selected, as an image: the selected area of the visible image, or else the selected
+    /// layers (cropped to their bounds), or else the active layer.
+    pub fn selection_image(&self) -> Option<(RgbaImage, String)> {
+        let doc = &self.tab()?.doc;
+        if let Some(sel) = &doc.selection {
+            let r = sel.bounds;
+            let full = doc.composite();
+            let mut out = image::imageops::crop_imm(&full, r.x as u32, r.y as u32, r.w as u32, r.h as u32).to_image();
+            for (x, y, p) in out.enumerate_pixels_mut() {
+                p.0[3] = (p.0[3] as f32 * sel.weight(r.x + x as i32, r.y + y as i32)).round() as u8;
+            }
+            return Some((out, format!("{} (seleção)", doc.name)));
+        }
+        let idx = doc.selected_indices();
+        let r = idx.iter().fold(IRect::new(0, 0, 0, 0), |acc, &i| acc.union(&doc.layers[i].rect()));
+        if r.is_empty() {
+            return None;
+        }
+        let layers: Vec<Layer> = idx
+            .iter()
+            .map(|&i| {
+                let mut l = doc.layers[i].clone();
+                l.x -= r.x;
+                l.y -= r.y;
+                l
+            })
+            .collect();
+        let refs: Vec<&Layer> = layers.iter().collect();
+        let name = if idx.len() == 1 { doc.layers[idx[0]].name.clone() } else { format!("{} ({} camadas)", doc.name, idx.len()) };
+        Some((crate::doc::composite_layers(r.w as u32, r.h as u32, &refs), name))
+    }
+
+    pub fn export_selection(&mut self) {
+        self.settle();
+        if let Some((img, name)) = self.selection_image() {
+            self.export_image(&img, &name);
+        }
+    }
+
+    fn export_image(&mut self, img: &RgbaImage, name: &str) {
         let mut d = rfd::FileDialog::new().set_title("Exportar imagem").set_file_name(format!("{name}.png"));
         for e in io::EXPORT_EXTENSIONS {
             d = d.add_filter(e.to_uppercase(), &[*e]);
@@ -457,7 +658,7 @@ impl TexFlowApp {
             if path.extension().is_none() {
                 path.set_extension("png");
             }
-            match io::export(&img, &path, self.ed.settings.jpeg_quality) {
+            match io::export(img, &path, self.ed.settings.jpeg_quality) {
                 Ok(()) => self.toast(format!("Exportado: {}", path.display())),
                 Err(e) => self.error(format!("Erro ao exportar: {e:#}")),
             }
@@ -504,9 +705,165 @@ impl TexFlowApp {
         }
     }
 
+    /// Applies work that is still pending (a moved transform box, a polygon being drawn) so an
+    /// operation sees the layer as it looks on screen.
+    pub fn settle(&mut self) {
+        self.ed.lasso.clear();
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            canvas::commit_transform(&mut tab.doc, &mut self.ed);
+        }
+    }
+
+    pub fn new_layer(&mut self) {
+        self.settle();
+        if let Some(d) = self.doc_mut() {
+            d.checkpoint("Nova camada");
+            let name = d.next_layer_name("Camada");
+            d.add_layer(Layer::filled(name, d.width, d.height, [0, 0, 0, 0]));
+            d.selected.clear();
+        }
+    }
+
+    pub fn delete_layers(&mut self) {
+        self.settle();
+        let Some(d) = self.doc_mut() else { return };
+        if d.layers.is_empty() {
+            return;
+        }
+        d.checkpoint("Excluir camada");
+        let idx = d.selected_indices();
+        for &i in idx.iter().rev() {
+            d.layers.remove(i);
+        }
+        d.selected.clear();
+        d.active = idx[0].min(d.layers.len().saturating_sub(1));
+    }
+
+    pub fn move_layer(&mut self, up: bool) {
+        self.settle();
+        let Some(d) = self.doc_mut() else { return };
+        let a = d.active;
+        if up && a + 1 < d.layers.len() {
+            d.checkpoint("Reordenar");
+            d.layers.swap(a, a + 1);
+            d.active += 1;
+        } else if !up && a > 0 {
+            d.checkpoint("Reordenar");
+            d.layers.swap(a, a - 1);
+            d.active -= 1;
+        }
+    }
+
+    /// Merges the active layer into the one below it.
+    pub fn merge_down(&mut self) {
+        self.settle();
+        let Some(doc) = self.doc_mut() else { return };
+        let i = doc.active;
+        if i == 0 || i >= doc.layers.len() {
+            return;
+        }
+        let (top, bottom) = (doc.layers[i].clone(), doc.layers[i - 1].clone());
+        let r = top.rect().union(&bottom.rect());
+        let mut t = top;
+        let mut b = bottom.clone();
+        t.x -= r.x;
+        t.y -= r.y;
+        b.x -= r.x;
+        b.y -= r.y;
+        b.visible = true;
+        let img = crate::doc::composite_layers(r.w as u32, r.h as u32, &[&b, &t]);
+        doc.checkpoint("Mesclar camadas");
+        let mut merged = Layer::new(bottom.name.clone(), img);
+        merged.x = r.x;
+        merged.y = r.y;
+        merged.blend = bottom.blend;
+        doc.layers.remove(i);
+        doc.layers[i - 1] = merged;
+        doc.active = i - 1;
+        doc.selected.clear();
+    }
+
+    pub fn flip(&mut self, horizontal: bool) {
+        if horizontal {
+            self.layer_geometry("Espelhar", image::imageops::flip_horizontal, image::imageops::flip_horizontal, false);
+        } else {
+            self.layer_geometry("Espelhar", image::imageops::flip_vertical, image::imageops::flip_vertical, false);
+        }
+    }
+
+    pub fn rotate90(&mut self, clockwise: bool) {
+        if clockwise {
+            self.layer_geometry("Girar 90°", image::imageops::rotate90, image::imageops::rotate90, true);
+        } else {
+            self.layer_geometry("Girar 90°", image::imageops::rotate270, image::imageops::rotate270, true);
+        }
+    }
+
+    /// New layer with the selected pixels of the active layer (Ctrl+J), or cut out of it (Ctrl+Shift+J).
+    pub fn layer_from_selection(&mut self, cut: bool) {
+        self.settle();
+        let Some(d) = self.doc_mut() else { return };
+        let Some(sel) = d.selection.clone() else { return };
+        let Some(l) = d.active_layer() else { return };
+        let r = sel.bounds.intersect(&l.rect());
+        if r.is_empty() {
+            return;
+        }
+        let mut img = RgbaImage::new(r.w as u32, r.h as u32);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let (dx, dy) = (r.x + x as i32, r.y + y as i32);
+            let mut px = l.pixel((dx - l.x) as u32, (dy - l.y) as u32);
+            px[3] = (px[3] as f32 * sel.weight(dx, dy)).round() as u8;
+            *p = image::Rgba(px);
+        }
+        let name = format!("{} {}", l.name, if cut { "(recortada)" } else { "(cópia)" });
+        let locked = l.locked;
+        d.checkpoint(if cut { "Recortar para nova camada" } else { "Nova camada da seleção" });
+        if cut && !locked {
+            clear_selection_pixels(d);
+        }
+        let mut nl = Layer::new(name, img);
+        nl.x = r.x;
+        nl.y = r.y;
+        d.add_layer(nl);
+        d.selected.clear();
+    }
+
+    /// The canvas becomes the selected area (its bounding box).
+    pub fn crop_to_selection(&mut self) {
+        self.settle();
+        let Some(d) = self.doc_mut() else { return };
+        let Some(sel) = d.selection.clone() else { return };
+        let r = sel.bounds;
+        d.checkpoint("Cortar na seleção");
+        for l in &mut d.layers {
+            l.x -= r.x;
+            l.y -= r.y;
+        }
+        d.width = r.w as u32;
+        d.height = r.h as u32;
+        let m = image::imageops::crop_imm(&*sel.mask, r.x as u32, r.y as u32, r.w as u32, r.h as u32).to_image();
+        d.selection = Selection::from_mask(m);
+        if let Some(t) = self.tab_mut() {
+            t.view.needs_fit = true;
+        }
+    }
+
+    /// Erases everything of the active layer outside the selection.
+    pub fn clear_outside_selection(&mut self) {
+        self.settle();
+        let Some(d) = self.doc_mut() else { return };
+        let Some(inv) = d.selection.as_ref().map(|s| s.inverted()) else { return };
+        let Some(inv) = inv else { return };
+        d.checkpoint("Apagar fora da seleção");
+        let keep = d.selection.replace(inv);
+        clear_selection_pixels(d);
+        d.selection = keep;
+    }
+
     /// Rotates / flips the selected layers around their centre.
     fn layer_geometry(&mut self, label: &str, f: impl Fn(&RgbaImage) -> RgbaImage, g: impl Fn(&image::GrayImage) -> image::GrayImage, swaps: bool) {
-        self.ed.transform = None;
+        self.settle();
         let Some(d) = self.doc_mut() else { return };
         let idx: Vec<usize> = d.selected_indices().into_iter().filter(|&i| !d.layers[i].locked).collect();
         if idx.is_empty() {
@@ -638,6 +995,9 @@ impl TexFlowApp {
         if sc(cmd, Key::S) {
             self.save(false);
         }
+        if sc(Modifiers::COMMAND | Modifiers::ALT, Key::E) {
+            self.export_selection();
+        }
         if sc(cmd_shift, Key::E) {
             self.export(true);
         }
@@ -650,43 +1010,49 @@ impl TexFlowApp {
         if sc(Modifiers::CTRL, Key::Tab) && !self.tabs.is_empty() {
             self.active = (self.active + 1) % self.tabs.len();
         }
-        if sc(cmd, Key::A) {
-            if let Some(d) = self.doc_mut() {
+        if sc(cmd, Key::A)
+            && let Some(d) = self.doc_mut() {
                 d.checkpoint("Selecionar tudo");
                 d.selection = Selection::rect(d.width, d.height, d.bounds());
             }
-        }
-        if sc(cmd, Key::D) {
-            if let Some(d) = self.doc_mut() {
-                if d.selection.is_some() {
+        if sc(cmd, Key::D)
+            && let Some(d) = self.doc_mut()
+                && d.selection.is_some() {
                     d.checkpoint("Desmarcar");
                     d.selection = None;
                 }
-            }
-        }
         if sc(cmd, Key::I) {
             self.invert_selection();
         }
-        if sc(cmd, Key::J) {
-            self.duplicate_layer();
+        if sc(cmd_shift, Key::J) {
+            self.layer_from_selection(true);
         }
-        if sc(cmd, Key::Num0) {
-            if let Some(t) = self.tab_mut() {
-                t.view.needs_fit = true;
+        if sc(cmd, Key::J) {
+            if self.tab().is_some_and(|t| t.doc.selection.is_some()) {
+                self.layer_from_selection(false);
+            } else {
+                self.duplicate_layer();
             }
         }
-        if sc(cmd, Key::Num1) {
-            if let Some(t) = self.tab_mut() {
+        if sc(Modifiers::NONE, Key::L) {
+            // The lasso lives inside the selection tool now.
+            self.ed.tool = Tool::Select;
+            self.ed.settings.sel_shape = if self.ed.settings.sel_shape == SelShape::Lasso { SelShape::Polygon } else { SelShape::Lasso };
+        }
+        if sc(cmd, Key::Num0)
+            && let Some(t) = self.tab_mut() {
+                t.view.needs_fit = true;
+            }
+        if sc(cmd, Key::Num1)
+            && let Some(t) = self.tab_mut() {
                 t.view.zoom = 1.0;
                 t.view.pan = egui::Vec2::ZERO;
             }
-        }
-        if self.ed.lasso.is_empty() && (sc(Modifiers::NONE, Key::Delete) || sc(Modifiers::NONE, Key::Backspace)) {
-            if let Some(d) = self.doc_mut() {
+        if self.ed.lasso.is_empty() && (sc(Modifiers::NONE, Key::Delete) || sc(Modifiers::NONE, Key::Backspace))
+            && let Some(d) = self.doc_mut() {
                 d.checkpoint("Apagar");
                 clear_selection_pixels(d);
             }
-        }
         if sc(Modifiers::NONE, Key::X) {
             std::mem::swap(&mut self.ed.settings.primary, &mut self.ed.settings.secondary);
         }
@@ -723,16 +1089,17 @@ impl TexFlowApp {
     }
 
     pub fn duplicate_layer(&mut self) {
-        if let Some(d) = self.doc_mut() {
-            if let Some(l) = d.active_layer().cloned() {
+        self.settle();
+        if let Some(d) = self.doc_mut()
+            && let Some(l) = d.active_layer().cloned() {
                 d.checkpoint("Duplicar camada");
                 let mut c = l;
                 c.id = crate::doc::next_id();
                 c.name = format!("{} cópia", c.name);
                 c.touch();
                 d.add_layer(c);
+                d.selected.clear();
             }
-        }
     }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
@@ -759,6 +1126,9 @@ impl TexFlowApp {
                 if ui.add_enabled(has_doc, egui::Button::new(format!("{} Importar como camadas…", icon::IMAGE)).shortcut_text("Ctrl+Shift+I")).clicked() {
                     self.import_dialog();
                 }
+                if ui.button(format!("{} Empacotar canais (ORM, máscaras)…", icon::STACK_SIMPLE)).on_hover_text("Junta mapas P&B (AO, roughness, metallic…) num só arquivo, um em cada canal").clicked() {
+                    self.dialog = Some(Dialog::pack(self.tab().map(|t| &t.doc)));
+                }
                 ui.separator();
                 if ui.add_enabled(has_doc, egui::Button::new(format!("{} Salvar", icon::FLOPPY_DISK)).shortcut_text("Ctrl+S")).clicked() {
                     self.save(false);
@@ -772,6 +1142,13 @@ impl TexFlowApp {
                 }
                 if ui.add_enabled(has_doc, egui::Button::new("Exportar camada ativa…").shortcut_text("Ctrl+Shift+E")).clicked() {
                     self.export(true);
+                }
+                if ui
+                    .add_enabled(has_doc, egui::Button::new(format!("{} Exportar seleção…", icon::SELECTION)).shortcut_text("Ctrl+Alt+E"))
+                    .on_hover_text("A área selecionada da imagem; sem seleção, as camadas selecionadas")
+                    .clicked()
+                {
+                    self.export_selection();
                 }
                 ui.horizontal(|ui| {
                     ui.label("Qualidade JPG");
@@ -812,36 +1189,50 @@ impl TexFlowApp {
                         fill_selection(d, c);
                     }
                 }
-                if ui.add_enabled(has_doc, egui::Button::new(format!("{} Apagar conteúdo", icon::TRASH)).shortcut_text("Del")).clicked() {
-                    if let Some(d) = self.doc_mut() {
+                if ui.add_enabled(has_doc, egui::Button::new(format!("{} Apagar conteúdo", icon::TRASH)).shortcut_text("Del")).clicked()
+                    && let Some(d) = self.doc_mut() {
                         d.checkpoint("Apagar");
                         clear_selection_pixels(d);
                     }
-                }
             });
 
             ui.menu_button("Seleção", |ui| {
                 ui.add_enabled_ui(has_doc, |ui| {
-                    if ui.add(egui::Button::new(format!("{} Selecionar tudo", icon::SELECTION_ALL)).shortcut_text("Ctrl+A")).clicked() {
-                        if let Some(d) = self.doc_mut() {
+                    if ui.add(egui::Button::new(format!("{} Selecionar tudo", icon::SELECTION_ALL)).shortcut_text("Ctrl+A")).clicked()
+                        && let Some(d) = self.doc_mut() {
                             d.checkpoint("Selecionar tudo");
                             d.selection = Selection::rect(d.width, d.height, d.bounds());
                         }
-                    }
-                    if ui.add(egui::Button::new("Desmarcar").shortcut_text("Ctrl+D")).clicked() {
-                        if let Some(d) = self.doc_mut() {
+                    if ui.add(egui::Button::new("Desmarcar").shortcut_text("Ctrl+D")).clicked()
+                        && let Some(d) = self.doc_mut() {
                             d.checkpoint("Desmarcar");
                             d.selection = None;
                         }
-                    }
                     if ui.add(egui::Button::new("Inverter seleção").shortcut_text("Ctrl+I")).clicked() {
                         self.invert_selection();
                     }
-                    if ui.button("Selecionar pelo alpha da camada").clicked() {
-                        if let Some(d) = self.doc_mut() {
+                    if ui.button("Selecionar pelo alpha da camada").clicked()
+                        && let Some(d) = self.doc_mut() {
                             select_from_alpha(d);
                         }
-                    }
+                    ui.separator();
+                    let has_sel = self.tab().is_some_and(|t| t.doc.selection.is_some());
+                    ui.add_enabled_ui(has_sel, |ui| {
+                        if ui.add(egui::Button::new(format!("{} Nova camada com a seleção", icon::COPY_SIMPLE)).shortcut_text("Ctrl+J")).clicked() {
+                            self.layer_from_selection(false);
+                        }
+                        if ui.add(egui::Button::new(format!("{} Recortar para nova camada", icon::SCISSORS)).shortcut_text("Ctrl+Shift+J")).clicked() {
+                            self.layer_from_selection(true);
+                        }
+                        if ui.button(format!("{} Cortar a tela na seleção", icon::CROP)).on_hover_text("A imagem passa a ter só a área selecionada").clicked() {
+                            self.crop_to_selection();
+                        }
+                        if ui.button("Apagar fora da seleção").clicked() {
+                            self.clear_outside_selection();
+                        }
+                    })
+                    .response
+                    .on_disabled_hover_text("Faça uma seleção primeiro (M)");
                 });
             });
 
@@ -850,6 +1241,7 @@ impl TexFlowApp {
                     if ui.button(format!("{} Ajustes de imagem…", icon::SLIDERS_HORIZONTAL)).clicked() {
                         self.dialog = dialogs::open_adjust(self);
                     }
+                    ui.menu_button(format!("{} Presets de ajuste", icon::BOOKMARK_SIMPLE), |ui| panels::preset_menu(self, ui));
                     if ui.button(format!("{} Remover fundo por cor…", icon::MAGIC_WAND)).clicked() {
                         self.dialog = dialogs::open_color_to_alpha(self);
                     }
@@ -870,10 +1262,13 @@ impl TexFlowApp {
                     if ui.button("Tamanho da tela…").clicked() {
                         self.dialog = self.tab().map(|t| Dialog::canvas_size(&t.doc));
                     }
-                    if ui.button("Ajustar tela às camadas").clicked() {
-                        if let Some(d) = self.doc_mut() {
+                    if ui.button("Ajustar tela às camadas").clicked()
+                        && let Some(d) = self.doc_mut() {
                             fit_canvas_to_layers(d);
                         }
+                    let has_sel = self.tab().is_some_and(|t| t.doc.selection.is_some());
+                    if ui.add_enabled(has_sel, egui::Button::new(format!("{} Cortar a tela na seleção", icon::CROP))).on_disabled_hover_text("Faça uma seleção primeiro (M)").clicked() {
+                        self.crop_to_selection();
                     }
                     ui.separator();
                     ui.label(RichText::new("Camada ativa").small().color(theme::TEXT_DIM));
@@ -881,28 +1276,26 @@ impl TexFlowApp {
                         self.ed.tool = Tool::Transform;
                     }
                     if ui.button(format!("{} Girar 90° horário", icon::ARROW_CLOCKWISE)).clicked() {
-                        self.layer_geometry("Girar 90°", |i| image::imageops::rotate90(i), |m| image::imageops::rotate90(m), true);
+                        self.rotate90(true);
                     }
                     if ui.button(format!("{} Girar 90° anti-horário", icon::ARROW_COUNTER_CLOCKWISE)).clicked() {
-                        self.layer_geometry("Girar 90°", |i| image::imageops::rotate270(i), |m| image::imageops::rotate270(m), true);
+                        self.rotate90(false);
                     }
                     if ui.button(format!("{} Espelhar na horizontal", icon::FLIP_HORIZONTAL)).clicked() {
-                        self.layer_geometry("Espelhar", |i| image::imageops::flip_horizontal(i), |m| image::imageops::flip_horizontal(m), false);
+                        self.flip(true);
                     }
                     if ui.button(format!("{} Espelhar na vertical", icon::FLIP_VERTICAL)).clicked() {
-                        self.layer_geometry("Espelhar", |i| image::imageops::flip_vertical(i), |m| image::imageops::flip_vertical(m), false);
+                        self.flip(false);
                     }
-                    if ui.button("Deslocar metade (checar emendas)").clicked() {
-                        if let Some(d) = self.doc_mut() {
-                            if let Some(l) = d.active_layer() {
+                    if ui.button("Deslocar metade (checar emendas)").clicked()
+                        && let Some(d) = self.doc_mut()
+                            && let Some(l) = d.active_layer() {
                                 let img = crate::ops::seamless::offset_wrap(&l.image, l.width() as i32 / 2, l.height() as i32 / 2);
                                 d.checkpoint("Deslocar metade");
                                 let l = d.active_layer_mut().unwrap();
                                 *l.image_mut() = img;
                                 l.touch();
                             }
-                        }
-                    }
                 });
             });
 
@@ -910,15 +1303,14 @@ impl TexFlowApp {
                 ui.add_enabled_ui(has_doc, |ui| {
                     ui.label(RichText::new("Extrair canal da camada ativa").small().color(theme::TEXT_DIM));
                     for ch in crate::ops::channels::Channel::ALL {
-                        if ui.button(format!("{} {}", icon::DROP, ch.label())).clicked() {
-                            if let Some(d) = self.doc_mut() {
+                        if ui.button(format!("{} {}", icon::DROP, ch.label())).clicked()
+                            && let Some(d) = self.doc_mut() {
                                 extract_channel(d, ch);
                             }
-                        }
                     }
                     ui.separator();
-                    if ui.button(format!("{} Empacotar canais (ORM, máscaras)…", icon::STACK)).clicked() {
-                        self.dialog = self.tab().map(|t| Dialog::pack(&t.doc));
+                    if ui.button(format!("{} Empacotar canais (ORM, máscaras)…", icon::STACK_SIMPLE)).clicked() {
+                        self.dialog = Some(Dialog::pack(self.tab().map(|t| &t.doc)));
                     }
                 });
             });
@@ -927,6 +1319,8 @@ impl TexFlowApp {
                 ui.label(RichText::new("Só muda a tela, não a textura").small().color(theme::TEXT_DIM));
                 ui.checkbox(&mut self.ed.settings.tile_preview, "Prévia repetida (tile)  [Shift+T]");
                 ui.checkbox(&mut self.ed.settings.show_guides, "Guias de encaixe e bloqueio ao mover");
+                ui.checkbox(&mut self.ed.settings.clip_outside, "Esconder o que fica fora da tela");
+                ui.checkbox(&mut self.ed.settings.show_preview, "Prévia da textura no canto");
                 // Number fields inside: only a click outside closes it.
                 egui::containers::menu::SubMenuButton::new(format!("{} Grade", icon::GRID_NINE))
                     .config(crate::panels::sticky_menu())
@@ -945,20 +1339,18 @@ impl TexFlowApp {
                     }
                 });
                 ui.separator();
-                if ui.add_enabled(has_doc, egui::Button::new("Enquadrar").shortcut_text("Ctrl+0")).clicked() {
-                    if let Some(t) = self.tab_mut() {
+                if ui.add_enabled(has_doc, egui::Button::new("Enquadrar").shortcut_text("Ctrl+0")).clicked()
+                    && let Some(t) = self.tab_mut() {
                         t.view.needs_fit = true;
                     }
-                }
-                if ui.add_enabled(has_doc, egui::Button::new("Tamanho real (100%)").shortcut_text("Ctrl+1")).clicked() {
-                    if let Some(t) = self.tab_mut() {
+                if ui.add_enabled(has_doc, egui::Button::new("Tamanho real (100%)").shortcut_text("Ctrl+1")).clicked()
+                    && let Some(t) = self.tab_mut() {
                         t.view.zoom = 1.0;
                         t.view.pan = egui::Vec2::ZERO;
                     }
-                }
             });
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| window_buttons(ui));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), window_buttons);
         });
     }
 
@@ -1024,8 +1416,23 @@ pub fn fill_selection(d: &mut Document, color: [u8; 4]) {
     let sel = d.selection.clone();
     let Some(l) = d.active_layer_mut() else { return };
     let w = layer_weight(&sel, l.x, l.y);
-    crate::ops::paint::fill(l.image_mut(), color, &w);
+    let keep = l.alpha_locked;
+    with_alpha_lock(l.image_mut(), keep, |img| crate::ops::paint::fill(img, color, &w));
     l.touch();
+}
+
+/// Runs `f` on the pixels; with `keep_alpha` the alpha of every pixel is put back afterwards
+/// (only the colour changes: recolouring an icon keeps its shape).
+pub fn with_alpha_lock<R>(img: &mut RgbaImage, keep_alpha: bool, f: impl FnOnce(&mut RgbaImage) -> R) -> R {
+    if !keep_alpha {
+        return f(img);
+    }
+    let alpha: Vec<u8> = img.pixels().map(|p| p.0[3]).collect();
+    let r = f(img);
+    for (p, a) in img.pixels_mut().zip(alpha) {
+        p.0[3] = a;
+    }
+    r
 }
 
 pub fn select_from_alpha(d: &mut Document) {
@@ -1095,28 +1502,37 @@ impl eframe::App for TexFlowApp {
         if !self.tabs.is_empty() {
             match self.ed.settings.layers_dock {
                 Dock::Right => {
-                    egui::Panel::right("layers").resizable(true).default_size(280.0).min_size(240.0).frame(theme::panel_frame(10)).show(ui, |ui| panels::layers_panel(self, ui));
+                    egui::Panel::right("layers-panel").resizable(true).default_size(300.0).min_size(240.0).max_size(640.0).frame(theme::panel_frame(10)).show(ui, |ui| panels::layers_panel(self, ui));
                 }
                 Dock::Left => {
-                    egui::Panel::left("layers-left").resizable(true).default_size(280.0).min_size(240.0).frame(theme::panel_frame(10)).show(ui, |ui| panels::layers_panel(self, ui));
+                    egui::Panel::left("layers-panel-left").resizable(true).default_size(300.0).min_size(240.0).max_size(640.0).frame(theme::panel_frame(10)).show(ui, |ui| panels::layers_panel(self, ui));
                 }
                 Dock::Floating => {}
             }
         }
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG)).show(ui, |ui| {
-            let blocked = self.dialog.is_some();
-            match self.tabs.get_mut(self.active) {
-                Some(tab) => canvas::show(ui, tab, &mut self.ed, blocked),
-                None => {
-                    if let Some(a) = panels::welcome(ui) {
-                        match a {
-                            panels::WelcomeAction::New => self.dialog = Some(Dialog::new_document()),
-                            panels::WelcomeAction::Open => self.open_dialog(),
+        let canvas_resp = egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::BG))
+            .show(ui, |ui| {
+                // Windows like "Ajustes de imagem" float above the canvas: zoom and pan still work,
+                // but the tools wait until they are closed.
+                let blocked = self.dialog.as_ref().map(|d| if d.is_modal() { canvas::Blocked::All } else { canvas::Blocked::Tools });
+                match self.tabs.get_mut(self.active) {
+                    Some(tab) => Some(canvas::show(ui, tab, &mut self.ed, blocked.unwrap_or(canvas::Blocked::No))),
+                    None => {
+                        if let Some(a) = panels::welcome(ui) {
+                            match a {
+                                panels::WelcomeAction::New => self.dialog = Some(Dialog::new_document()),
+                                panels::WelcomeAction::Open => self.open_dialog(),
+                            }
                         }
+                        None
                     }
                 }
-            }
-        });
+            })
+            .inner;
+        if let Some(r) = canvas_resp.filter(|_| self.dialog.is_none()) {
+            r.context_menu(|ui| panels::layer_menu(self, ui));
+        }
 
         if !self.tabs.is_empty() && self.ed.settings.layers_dock == Dock::Floating {
             let mut open = true;
@@ -1149,6 +1565,16 @@ impl eframe::App for TexFlowApp {
         }
 
         dialogs::show(self, &ctx);
+        if self.ed.presets_open {
+            let mut open = true;
+            egui::Window::new(format!("{} Presets de ajuste", icon::BOOKMARK_SIMPLE))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_pos(ctx.content_rect().right_top() + egui::vec2(-640.0, 140.0))
+                .show(&ctx, |ui| panels::preset_menu(self, ui));
+            self.ed.presets_open &= open;
+        }
         self.toasts(&ctx);
         resize_edges(&ctx);
 

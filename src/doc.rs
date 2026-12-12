@@ -82,6 +82,87 @@ impl Adjustment {
     }
 }
 
+/// How a layer mixes with what is below it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    SoftLight,
+    Add,
+    Subtract,
+    Darken,
+    Lighten,
+    Difference,
+}
+
+impl BlendMode {
+    pub const ALL: [BlendMode; 10] = [
+        BlendMode::Normal,
+        BlendMode::Multiply,
+        BlendMode::Screen,
+        BlendMode::Overlay,
+        BlendMode::SoftLight,
+        BlendMode::Add,
+        BlendMode::Subtract,
+        BlendMode::Darken,
+        BlendMode::Lighten,
+        BlendMode::Difference,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BlendMode::Normal => "Normal",
+            BlendMode::Multiply => "Multiplicar",
+            BlendMode::Screen => "Tela (clarear)",
+            BlendMode::Overlay => "Sobrepor",
+            BlendMode::SoftLight => "Luz suave",
+            BlendMode::Add => "Adição",
+            BlendMode::Subtract => "Subtração",
+            BlendMode::Darken => "Escurecer",
+            BlendMode::Lighten => "Clarear",
+            BlendMode::Difference => "Diferença",
+        }
+    }
+
+    /// Short name for the layer row.
+    pub fn short(self) -> &'static str {
+        match self {
+            BlendMode::Normal => "Normal",
+            BlendMode::Multiply => "Multipl.",
+            BlendMode::Screen => "Tela",
+            BlendMode::Overlay => "Sobrepor",
+            BlendMode::SoftLight => "Luz suave",
+            BlendMode::Add => "Adição",
+            BlendMode::Subtract => "Subtr.",
+            BlendMode::Darken => "Escurecer",
+            BlendMode::Lighten => "Clarear",
+            BlendMode::Difference => "Diferença",
+        }
+    }
+
+    /// Blends one channel (0..1): `b` below, `s` the layer.
+    #[inline]
+    pub fn mix(self, b: f32, s: f32) -> f32 {
+        match self {
+            BlendMode::Normal => s,
+            BlendMode::Multiply => b * s,
+            BlendMode::Screen => b + s - b * s,
+            BlendMode::Overlay => {
+                if b < 0.5 { 2.0 * b * s } else { 1.0 - 2.0 * (1.0 - b) * (1.0 - s) }
+            }
+            BlendMode::SoftLight => (1.0 - 2.0 * s) * b * b + 2.0 * s * b,
+            BlendMode::Add => (b + s).min(1.0),
+            BlendMode::Subtract => (b - s).max(0.0),
+            BlendMode::Darken => b.min(s),
+            BlendMode::Lighten => b.max(s),
+            BlendMode::Difference => (b - s).abs(),
+        }
+    }
+}
+
 /// What the brush and fills act on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -105,7 +186,13 @@ pub struct Layer {
     pub y: i32,
     pub visible: bool,
     pub locked: bool,
+    /// Painting and fills keep the alpha of every pixel (recolour an icon without touching its shape).
+    pub alpha_locked: bool,
     pub opacity: f32,
+    pub blend: BlendMode,
+    /// Set on layers made with the shape tool: the shape is redrawn from this when it is edited
+    /// or resized. Painting on the pixels turns the layer into a plain image.
+    pub shape: Option<crate::ops::paint::ShapeStyle>,
     /// Changes whenever the pixels, masks or adjustments change (see [`Layer::touch`]).
     pub rev: u64,
     /// Changes on every partial change while painting (see [`Layer::mark_dirty`]).
@@ -126,7 +213,10 @@ impl Layer {
             y: 0,
             visible: true,
             locked: false,
+            alpha_locked: false,
             opacity: 1.0,
+            blend: BlendMode::Normal,
+            shape: None,
             rev: next_id(),
             generation: 0,
             dirty: None,
@@ -163,7 +253,25 @@ impl Layer {
     }
 
     pub fn image_mut(&mut self) -> &mut RgbaImage {
+        self.shape = None;
         Arc::make_mut(&mut self.image)
+    }
+
+    /// Redraws a shape layer at `w`×`h` from its style (nothing for other layers).
+    pub fn redraw_shape(&mut self, w: u32, h: u32) {
+        let Some(st) = self.shape else { return };
+        let (w, h) = (w.max(1), h.max(1));
+        self.image = Arc::new(crate::ops::paint::render_shape(w, h, &st));
+        let resize = |m: &GrayImage| image::imageops::resize(m, w, h, image::imageops::FilterType::Triangle);
+        if let Some(m) = &self.mask {
+            self.mask = Some(Arc::new(resize(m)));
+        }
+        for a in &mut self.adjustments {
+            if let Some(m) = &a.mask {
+                a.mask = Some(Arc::new(resize(m)));
+            }
+        }
+        self.touch();
     }
 
     pub fn adjustment(&self, id: u64) -> Option<&Adjustment> {
@@ -397,11 +505,10 @@ impl Document {
     /// Makes `i` the active layer; with `add` the previous selection is kept (multi-select).
     pub fn select_layer(&mut self, i: usize, add: bool) {
         if add {
-            if let Some(cur) = self.layers.get(self.active) {
-                if !self.selected.contains(&cur.id) {
+            if let Some(cur) = self.layers.get(self.active)
+                && !self.selected.contains(&cur.id) {
                     self.selected.push(cur.id);
                 }
-            }
         } else {
             self.selected.clear();
         }
@@ -412,13 +519,12 @@ impl Document {
     pub fn deselect_layer(&mut self, i: usize) {
         let id = self.layers[i].id;
         self.selected.retain(|&s| s != id);
-        if i == self.active {
-            if let Some(j) = (0..self.layers.len()).rev().find(|&j| self.selected.contains(&self.layers[j].id)) {
+        if i == self.active
+            && let Some(j) = (0..self.layers.len()).rev().find(|&j| self.selected.contains(&self.layers[j].id)) {
                 self.active = j;
                 let id = self.layers[j].id;
                 self.selected.retain(|&s| s != id);
             }
-        }
     }
 
     /// Saves the current state so it can be undone. Call before every change.
@@ -524,7 +630,7 @@ impl Document {
     }
 }
 
-/// Composites layers (bottom to top, "normal" blending with opacity and masks) onto a transparent canvas.
+/// Composites layers (bottom to top, with blend modes, opacity and masks) onto a transparent canvas.
 pub fn composite_layers(width: u32, height: u32, layers: &[&Layer]) -> RgbaImage {
     use rayon::prelude::*;
     let mut out = RgbaImage::new(width, height);
@@ -550,8 +656,12 @@ pub fn composite_layers(width: u32, height: u32, layers: &[&Layer]) -> RgbaImage
                 let da = d[3] as f32 / 255.0;
                 let oa = sa + da * (1.0 - sa);
                 for c in 0..3 {
-                    let sc = s[c] as f32 / 255.0;
+                    let mut sc = s[c] as f32 / 255.0;
                     let dc = d[c] as f32 / 255.0;
+                    if l.blend != BlendMode::Normal {
+                        // Where there is something below, the layer shows the blended colour.
+                        sc = (1.0 - da) * sc + da * l.blend.mix(dc, sc);
+                    }
                     let oc = (sc * sa + dc * da * (1.0 - sa)) / oa.max(1e-6);
                     d[c] = (oc * 255.0).round().clamp(0.0, 255.0) as u8;
                 }
@@ -588,6 +698,15 @@ mod tests {
         assert_eq!(d.layers[0].image.get_pixel(0, 0).0[0], 20, "only the second drag is undone");
         d.undo();
         assert_eq!(d.layers[0].image.get_pixel(0, 0).0[0], 0);
+    }
+
+    #[test]
+    fn multiply_darkens_what_is_below() {
+        let bg = Layer::filled("bg", 1, 1, [200, 100, 50, 255]);
+        let mut top = Layer::filled("top", 1, 1, [128, 128, 128, 255]);
+        top.blend = BlendMode::Multiply;
+        let out = composite_layers(1, 1, &[&bg, &top]);
+        assert_eq!(out.get_pixel(0, 0).0, [100, 50, 25, 255]);
     }
 
     #[test]

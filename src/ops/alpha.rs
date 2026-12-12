@@ -103,7 +103,7 @@ impl ColorToAlpha {
     }
 
     /// Non-destructive version: builds a layer mask instead of changing the pixels.
-    pub fn to_mask(&self, img: &RgbaImage) -> GrayImage {
+    pub fn to_mask(self, img: &RgbaImage) -> GrayImage {
         let pm = self.premultiplied(img);
         let mut m = GrayImage::new(img.width(), img.height());
         for (x, y, q) in pm.enumerate_pixels() {

@@ -23,13 +23,13 @@ impl Placement {
     }
 
     /// Local (unrotated, relative to the centre) → document.
-    pub fn to_doc(&self, lx: f32, ly: f32) -> (f32, f32) {
+    pub fn to_doc(self, lx: f32, ly: f32) -> (f32, f32) {
         let (s, c) = self.angle.sin_cos();
         (self.cx + lx * c - ly * s, self.cy + lx * s + ly * c)
     }
 
     /// Document → local (unrotated, relative to the centre).
-    pub fn to_local(&self, x: f32, y: f32) -> (f32, f32) {
+    pub fn to_local(self, x: f32, y: f32) -> (f32, f32) {
         let (s, c) = self.angle.sin_cos();
         let (dx, dy) = (x - self.cx, y - self.cy);
         (dx * c + dy * s, -dx * s + dy * c)

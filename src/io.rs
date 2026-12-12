@@ -132,6 +132,12 @@ struct LayerEntry {
     visible: bool,
     locked: bool,
     opacity: f32,
+    #[serde(default)]
+    blend: crate::doc::BlendMode,
+    #[serde(default)]
+    alpha_locked: bool,
+    #[serde(default)]
+    shape: Option<crate::ops::paint::ShapeStyle>,
     image: String,
     mask: Option<String>,
     #[serde(default)]
@@ -196,6 +202,9 @@ pub fn save_texf(doc: &Document, path: &Path) -> Result<()> {
                 visible: l.visible,
                 locked: l.locked,
                 opacity: l.opacity,
+                blend: l.blend,
+                alpha_locked: l.alpha_locked,
+                shape: l.shape,
                 image,
                 mask,
             });
@@ -247,6 +256,9 @@ pub fn load_texf(path: &Path) -> Result<Document> {
         l.visible = e.visible;
         l.locked = e.locked;
         l.opacity = e.opacity;
+        l.blend = e.blend;
+        l.alpha_locked = e.alpha_locked;
+        l.shape = e.shape;
         if let Some(m) = e.mask {
             let mask: GrayImage = image::load_from_memory_with_format(&read(&m)?, ImageFormat::Png)?.to_luma8();
             l.mask = Some(Arc::new(mask));
