@@ -598,6 +598,8 @@ pub struct Document {
     /// Extra layers selected together with the active one (ids), for moving or arranging several.
     pub selected: Vec<u64>,
     pub dirty: bool,
+    /// Goes up with every change (undo and redo included): autosave compares it.
+    pub edits: u64,
     history: History,
 }
 
@@ -613,6 +615,25 @@ impl Document {
             selection: None,
             selected: Vec::new(),
             dirty: false,
+            edits: 0,
+            history: History::default(),
+        }
+    }
+
+    /// The document without its undo history (cheap: images are shared), to save it in the
+    /// background.
+    pub fn copy_for_save(&self) -> Document {
+        Document {
+            name: self.name.clone(),
+            path: self.path.clone(),
+            width: self.width,
+            height: self.height,
+            layers: self.layers.clone(),
+            active: self.active,
+            selection: self.selection.clone(),
+            selected: self.selected.clone(),
+            dirty: self.dirty,
+            edits: self.edits,
             history: History::default(),
         }
     }
@@ -677,6 +698,7 @@ impl Document {
         }
         self.history.redo.clear();
         self.dirty = true;
+        self.edits += 1;
     }
 
     /// Like [`Self::checkpoint`], but repeated calls with the same label during one gesture
@@ -685,6 +707,7 @@ impl Document {
         let key = (label.to_owned(), gesture);
         if self.history.merge.as_ref() == Some(&key) && self.undo_label() == Some(label) {
             self.dirty = true;
+            self.edits += 1;
             return;
         }
         self.checkpoint(label);
@@ -719,6 +742,7 @@ impl Document {
             l.touch();
         }
         self.dirty = true;
+        self.edits += 1;
     }
 
     pub fn undo_label(&self) -> Option<&str> {

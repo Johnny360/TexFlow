@@ -12,8 +12,10 @@ mod io;
 mod ops;
 mod panels;
 mod psd_text;
+mod recovery;
 mod text;
 mod theme;
+mod update;
 mod widgets;
 
 fn main() -> eframe::Result {

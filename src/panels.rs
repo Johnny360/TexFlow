@@ -613,6 +613,10 @@ pub fn status_bar(app: &mut TexFlowApp, ui: &mut egui::Ui) {
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let gh = ui.add(egui::Button::new(RichText::new(icon::GITHUB_LOGO).color(theme::TEXT_DIM)).frame(false)).on_hover_text(tr!("TexFlow on GitHub", "TexFlow no GitHub"));
+            if gh.clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(crate::update::REPO_URL));
+            }
             ui.label(dim(format!("TexFlow {}", env!("CARGO_PKG_VERSION"))));
             ui.separator();
             // Canvas background (behind transparent areas).

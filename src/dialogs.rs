@@ -278,6 +278,72 @@ pub enum Dialog {
     ConfirmQuit,
     /// Painting on a shape or text layer turns it into pixels: confirm first.
     Rasterize { layer: u64, dont_ask: bool },
+    /// A newer TexFlow is on GitHub.
+    Update(Box<UpdateDialog>),
+    /// Autosaved documents of a TexFlow that closed without saving them.
+    Recover(Box<crate::recovery::Orphans>),
+}
+
+pub struct UpdateDialog {
+    pub release: crate::update::Release,
+    pub stage: UpdateStage,
+}
+
+pub enum UpdateStage {
+    /// What is new, Download / Not now.
+    Info,
+    /// These documents must be saved (or closed) first.
+    Unsaved(Vec<String>),
+    Downloading(Arc<crate::update::Download>),
+    /// Installed: restart now or later.
+    Ready,
+    /// Message, and whether the page on GitHub is the way out (no permission to write).
+    Failed(String),
+}
+
+impl Dialog {
+    pub fn update(release: crate::update::Release, stage: UpdateStage) -> Self {
+        Dialog::Update(Box::new(UpdateDialog { release, stage }))
+    }
+}
+
+/// Release notes (Markdown) as plain labels: headings bold, list items with a bullet.
+fn release_notes(ui: &mut egui::Ui, md: &str) {
+    for line in md.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            ui.add_space(4.0);
+            continue;
+        }
+        let clean = |s: &str| s.replace("**", "").replace('`', "");
+        if let Some(h) = t.strip_prefix("### ").or_else(|| t.strip_prefix("## ")).or_else(|| t.strip_prefix("# ")) {
+            ui.add_space(4.0);
+            ui.label(RichText::new(clean(h)).strong());
+        } else if let Some(item) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("•").color(theme::ACCENT));
+                ui.label(RichText::new(clean(item)).color(theme::TEXT_DIM));
+            });
+        } else {
+            ui.label(RichText::new(clean(t)).color(theme::TEXT_DIM));
+        }
+    }
+}
+
+enum Recover {
+    Open,
+    Discard,
+    Later,
+}
+
+/// A button that only reacts to the mouse (Enter does not press it by accident).
+fn wide_button(ui: &mut egui::Ui, text: &str, primary: bool) -> bool {
+    let b = if primary {
+        egui::Button::new(RichText::new(text).color(Color32::WHITE).strong()).fill(theme::ACCENT)
+    } else {
+        egui::Button::new(text)
+    };
+    ui.add(b.min_size(vec2(96.0, 30.0))).clicked()
 }
 
 impl Dialog {
@@ -1022,6 +1088,77 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
             out == Outcome::Open && !closed
         }
 
+        Dialog::Update(d) => update_dialog(app, ctx, d),
+
+        Dialog::Recover(o) => {
+            let mut choice = None;
+            let n = o.items.len();
+            let closed = center_modal(ctx, "recover", tr!("Recover unsaved work?", "Recuperar o trabalho não salvo?"), icon::CLOCK_COUNTER_CLOCKWISE, |ui| {
+                ui.set_max_width(440.0);
+                ui.label(tr!(
+                    "TexFlow closed before these documents were saved. Their last autosaved copies can be opened again:",
+                    "O TexFlow fechou antes de estes documentos serem salvos. As últimas cópias salvas automaticamente podem ser abertas de novo:"
+                ));
+                ui.add_space(6.0);
+                for it in &o.items {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(icon::FILE).color(theme::ACCENT));
+                        ui.label(&it.meta.name);
+                        ui.label(RichText::new(crate::recovery::ago(it.meta.time)).small().color(theme::TEXT_DIM));
+                    });
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new(tr!("{} Discard", "{} Descartar", icon::TRASH)).color(theme::DANGER)).min_size(vec2(96.0, 30.0)))
+                        .on_hover_text(tr!("Deletes the copies for good", "Apaga as cópias de vez"))
+                        .clicked()
+                    {
+                        choice = Some(Recover::Discard);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = if n == 1 { tr!("Recover", "Recuperar").to_owned() } else { tr!("Recover {}", "Recuperar {}", n) };
+                        if wide_button(ui, &label, true) {
+                            choice = Some(Recover::Open);
+                        }
+                        if wide_button(ui, tr!("Later", "Depois"), false) {
+                            choice = Some(Recover::Later);
+                        }
+                    });
+                });
+            });
+            match choice {
+                Some(Recover::Open) => {
+                    let mut ok = true;
+                    for it in &o.items {
+                        match crate::io::load_texf(&it.file) {
+                            Ok(mut doc) => {
+                                doc.name = it.meta.name.clone();
+                                doc.path = it.meta.path.clone();
+                                doc.dirty = true;
+                                app.add_tab(doc);
+                            }
+                            Err(e) => {
+                                ok = false;
+                                app.error(tr!("Could not recover \"{}\": {e:#}", "Não deu para recuperar \"{}\": {e:#}", it.meta.name));
+                            }
+                        }
+                    }
+                    if ok {
+                        crate::recovery::discard(&o.dirs);
+                        app.toast(tr!("Recovered — save them to keep them", "Recuperado — salve para manter"));
+                    }
+                    false
+                }
+                Some(Recover::Discard) => {
+                    crate::recovery::discard(&o.dirs);
+                    false
+                }
+                // "Later" (or closed): the copies stay for the next start.
+                Some(Recover::Later) => false,
+                None => !closed,
+            }
+        }
+
         Dialog::ConfirmQuit => {
             let names: Vec<String> = app.tabs.iter().filter(|t| t.doc.dirty).map(|t| t.doc.name.clone()).collect();
             let mut choice = None;
@@ -1052,6 +1189,181 @@ pub fn show(app: &mut TexFlowApp, ctx: &egui::Context) {
     };
     if keep && app.dialog.is_none() {
         app.dialog = Some(dialog);
+    }
+}
+
+/// The update window: what is new, download with progress, restart.
+fn update_dialog(app: &mut TexFlowApp, ctx: &egui::Context, d: &mut UpdateDialog) -> bool {
+    use crate::update::{self, InstallError};
+    use std::sync::atomic::Ordering::Relaxed;
+    enum Act {
+        Close,
+        Download,
+        Restart,
+        Page,
+        Cancel,
+    }
+    let cur = update::current();
+    let ver = d.release.version.clone();
+    // A download that has ended.
+    if let UpdateStage::Downloading(dl) = &d.stage {
+        match dl.result() {
+            None => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
+            Some(Ok(())) => {
+                app.update_installed = Some(d.release.clone());
+                app.update = None;
+                d.stage = UpdateStage::Ready;
+            }
+            Some(Err(InstallError::Cancelled)) => return false,
+            Some(Err(InstallError::NoPermission(e))) => {
+                d.stage = UpdateStage::Failed(tr!(
+                    "TexFlow cannot replace its own file in this folder ({e}). Download the new version from the page and extract it over this one.",
+                    "O TexFlow não tem permissão para trocar o próprio arquivo nesta pasta ({e}). Baixe a versão nova pela página e extraia por cima desta.";
+                ))
+            }
+            Some(Err(InstallError::Other(e))) => d.stage = UpdateStage::Failed(tr!("The download did not work: {e}", "O download não deu certo: {e}";)),
+        }
+    }
+    let unsaved = |app: &TexFlowApp| -> Vec<String> { app.tabs.iter().filter(|t| t.doc.dirty).map(|t| t.doc.name.clone()).collect() };
+    let title = match &d.stage {
+        UpdateStage::Ready => tr!("Update installed", "Atualização instalada"),
+        UpdateStage::Failed(_) => tr!("Could not update", "Não deu para atualizar"),
+        _ => tr!("New version available", "Nova versão disponível"),
+    };
+    let rtl = egui::Layout::right_to_left(egui::Align::Center);
+    let mut act = None;
+    let closed = center_modal(ctx, "update", title, icon::ARROW_CIRCLE_UP, |ui| {
+        ui.set_width(460.0);
+        match &d.stage {
+            UpdateStage::Info => {
+                ui.label(RichText::new(tr!("TexFlow {ver} is out — you have {cur}.", "Saiu o TexFlow {ver} — você está com o {cur}.";)).strong());
+                if !d.release.notes.trim().is_empty() {
+                    ui.add_space(8.0);
+                    egui::Frame::new().fill(theme::BG).corner_radius(8).inner_margin(10).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            release_notes(ui, &d.release.notes);
+                        });
+                    });
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.link(tr!("{} See on GitHub", "{} Ver no GitHub", icon::GITHUB_LOGO)).clicked() {
+                        act = Some(Act::Page);
+                    }
+                    ui.with_layout(rtl, |ui| {
+                        if d.release.asset.is_some() {
+                            if wide_button(ui, &tr!("{} Download and install", "{} Baixar e instalar", icon::DOWNLOAD_SIMPLE), true) {
+                                act = Some(Act::Download);
+                            }
+                        } else if wide_button(ui, &tr!("{} Open the download page", "{} Abrir a página de download", icon::DOWNLOAD_SIMPLE), true) {
+                            act = Some(Act::Page);
+                        }
+                        if wide_button(ui, tr!("Not now", "Agora não"), false) {
+                            act = Some(Act::Close);
+                        }
+                    });
+                });
+            }
+            UpdateStage::Unsaved(names) => {
+                ui.label(tr!("Save the open documents before updating. These have unsaved changes:", "Salve os documentos abertos antes de atualizar. Estes têm alterações não salvas:"));
+                ui.add_space(4.0);
+                for n in names {
+                    ui.label(RichText::new(format!("• {n}")).color(theme::TEXT_DIM));
+                }
+                ui.add_space(6.0);
+                ui.label(RichText::new(tr!("Then click \"New version\" at the top again.", "Depois, clique de novo em \"Nova versão\" lá em cima.")).small().color(theme::TEXT_DIM));
+                ui.add_space(12.0);
+                ui.with_layout(rtl, |ui| {
+                    if wide_button(ui, "OK", true) {
+                        act = Some(Act::Close);
+                    }
+                });
+            }
+            UpdateStage::Downloading(dl) => {
+                let (done, total) = (dl.done.load(Relaxed), dl.total.load(Relaxed));
+                ui.label(tr!("Downloading TexFlow {ver}…", "Baixando o TexFlow {ver}…";));
+                ui.add_space(8.0);
+                let frac = if total > 0 { (done as f32 / total as f32).min(1.0) } else { 0.0 };
+                let mb = |b: u64| b as f64 / 1_048_576.0;
+                ui.add(egui::ProgressBar::new(frac).desired_height(20.0).fill(theme::ACCENT).text(format!("{:.1} / {:.1} MB", mb(done), mb(total))));
+                ui.add_space(12.0);
+                ui.with_layout(rtl, |ui| {
+                    if wide_button(ui, tr!("Cancel", "Cancelar"), false) {
+                        act = Some(Act::Cancel);
+                    }
+                });
+            }
+            UpdateStage::Ready => {
+                ui.label(tr!(
+                    "TexFlow {ver} is ready. Restart to start using it — the files you have open will open again.",
+                    "O TexFlow {ver} está pronto. Reinicie para começar a usar — os arquivos que estão abertos vão abrir de novo.";
+                ));
+                ui.add_space(12.0);
+                ui.with_layout(rtl, |ui| {
+                    if wide_button(ui, &tr!("{} Restart now", "{} Reiniciar agora", icon::ARROWS_CLOCKWISE), true) {
+                        act = Some(Act::Restart);
+                    }
+                    if wide_button(ui, tr!("Later", "Depois"), false) {
+                        act = Some(Act::Close);
+                    }
+                });
+            }
+            UpdateStage::Failed(msg) => {
+                ui.label(msg);
+                ui.add_space(12.0);
+                ui.with_layout(rtl, |ui| {
+                    if wide_button(ui, &tr!("{} Open the download page", "{} Abrir a página de download", icon::DOWNLOAD_SIMPLE), true) {
+                        act = Some(Act::Page);
+                    }
+                    if wide_button(ui, tr!("Close", "Fechar"), false) {
+                        act = Some(Act::Close);
+                    }
+                });
+            }
+        }
+    });
+    match act {
+        Some(Act::Close) => false,
+        Some(Act::Page) => {
+            ctx.open_url(egui::OpenUrl::new_tab(d.release.page.clone()));
+            false
+        }
+        Some(Act::Cancel) => {
+            if let UpdateStage::Downloading(dl) = &d.stage {
+                dl.cancel.store(true, Relaxed);
+            }
+            false
+        }
+        Some(Act::Download) => {
+            let names = unsaved(app);
+            if !names.is_empty() {
+                d.stage = UpdateStage::Unsaved(names);
+            } else if let Some(a) = d.release.asset.clone() {
+                d.stage = UpdateStage::Downloading(update::start_install(a));
+            }
+            true
+        }
+        Some(Act::Restart) => {
+            let names = unsaved(app);
+            if !names.is_empty() {
+                d.stage = UpdateStage::Unsaved(names);
+                return true;
+            }
+            let files: Vec<std::path::PathBuf> = app.tabs.iter().filter_map(|t| t.doc.path.clone()).collect();
+            match update::restart(&files) {
+                Ok(()) => {
+                    app.confirm_quit(ctx);
+                    false
+                }
+                Err(e) => {
+                    d.stage = UpdateStage::Failed(tr!("Could not open the new version: {e}. Close TexFlow and open it again.", "Não deu para abrir a versão nova: {e}. Feche o TexFlow e abra de novo.";));
+                    true
+                }
+            }
+        }
+        // Esc or a click outside closes it, but not during the download.
+        None => !closed || matches!(d.stage, UpdateStage::Downloading(_)),
     }
 }
 

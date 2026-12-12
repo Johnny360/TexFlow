@@ -271,6 +271,11 @@ pub struct Settings {
     pub text: crate::text::TextData,
     /// Ask before painting turns a shape or text layer into plain pixels.
     pub warn_rasterize: bool,
+    /// Ask GitHub for a newer version when TexFlow opens.
+    pub check_updates: bool,
+    /// Keep copies of unsaved documents, offered back if TexFlow closes without saving them.
+    pub autosave: bool,
+    pub autosave_minutes: u32,
     /// Hide what lies outside the canvas (layers sticking out).
     pub clip_outside: bool,
     /// Small preview of the final texture in a corner of the canvas.
@@ -327,6 +332,9 @@ impl Default for Settings {
             shape_grad_radial: false,
             text: Default::default(),
             warn_rasterize: true,
+            check_updates: true,
+            autosave: true,
+            autosave_minutes: 3,
             clip_outside: false,
             show_preview: false,
             preview_tiled: true,
@@ -394,11 +402,16 @@ impl Default for View {
 pub struct Tab {
     pub doc: Document,
     pub view: View,
+    /// Name of its autosaved copy.
+    pub recovery_id: u64,
+    /// `doc.edits` when it was last autosaved (None: no copy).
+    pub autosaved: Option<u64>,
 }
 
 impl Tab {
     pub fn new(doc: Document) -> Self {
-        Self { doc, view: View::default() }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self { doc, view: View::default(), recovery_id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), autosaved: None }
     }
 }
 
@@ -494,6 +507,17 @@ pub struct TexFlowApp {
     pub dialog: Option<Dialog>,
     toasts: Vec<Toast>,
     quit_confirmed: bool,
+    /// Autosave folder of this TexFlow.
+    recovery: Option<crate::recovery::Session>,
+    autosave_job: Option<std::thread::JoinHandle<()>>,
+    last_autosave: f64,
+    checker: Option<crate::update::Checker>,
+    /// A newer version on GitHub.
+    pub update: Option<crate::update::Release>,
+    /// Downloaded and in place: used after a restart.
+    pub update_installed: Option<crate::update::Release>,
+    /// The window about the new version opened by itself once already.
+    update_shown: bool,
 }
 
 const SETTINGS_KEY: &str = "texflow-settings";
@@ -514,7 +538,25 @@ impl TexFlowApp {
             dialog: None,
             toasts: Vec::new(),
             quit_confirmed: false,
+            recovery: crate::recovery::Session::start(),
+            autosave_job: None,
+            last_autosave: 0.0,
+            checker: None,
+            update: None,
+            update_installed: None,
+            update_shown: false,
         };
+        crate::update::clean_leftovers();
+        if app.ed.settings.check_updates {
+            app.checker = Some(crate::update::Checker::start(false));
+        }
+        // Work left by a TexFlow that closed without saving it.
+        let orphans = crate::recovery::orphans();
+        if !orphans.items.is_empty() {
+            app.dialog = Some(Dialog::Recover(Box::new(orphans)));
+        } else {
+            crate::recovery::discard(&orphans.dirs);
+        }
         for f in files {
             app.open_path(&f, true);
         }
@@ -708,7 +750,10 @@ impl TexFlowApp {
             self.dialog = Some(Dialog::ConfirmClose(i));
             return;
         }
-        self.tabs.remove(i);
+        let t = self.tabs.remove(i);
+        if let Some(r) = &self.recovery {
+            r.remove(t.recovery_id);
+        }
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len().saturating_sub(1);
         } else if i < self.active {
@@ -1280,6 +1325,22 @@ impl TexFlowApp {
                 if ui.add_enabled(has_doc, egui::Button::new(tr!("Save as…", "Salvar como…")).shortcut_text("Ctrl+Shift+S")).clicked() {
                     self.save(true);
                 }
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.ed.settings.autosave, tr!("Autosave every", "Salvar automaticamente a cada")).on_hover_text(tr!(
+                        "Keeps a copy of the documents with unsaved changes. If TexFlow closes without saving them (crash, power cut), it offers them back the next time it opens. Your files are not changed.",
+                        "Guarda uma cópia dos documentos com alterações não salvas. Se o TexFlow fechar sem salvar (travou, acabou a luz), ele oferece recuperar na próxima vez que abrir. Seus arquivos não são alterados."
+                    ));
+                    ui.add_enabled_ui(self.ed.settings.autosave, |ui| {
+                        egui::ComboBox::from_id_salt("autosave-min")
+                            .selected_text(tr!("{} min", "{} min", self.ed.settings.autosave_minutes))
+                            .width(70.0)
+                            .show_ui(ui, |ui| {
+                                for m in [1, 3, 5, 10] {
+                                    ui.selectable_value(&mut self.ed.settings.autosave_minutes, m, tr!("{} min", "{} min", m));
+                                }
+                            });
+                    });
+                });
                 ui.separator();
                 if ui.add_enabled(has_doc, egui::Button::new(tr!("{} Export image…", "{} Exportar imagem…", icon::EXPORT)).shortcut_text("Ctrl+E")).clicked() {
                     self.export(false);
@@ -1498,7 +1559,39 @@ impl TexFlowApp {
                     }
             });
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), window_buttons);
+            ui.menu_button(tr!("Help", "Ajuda"), |ui| {
+                if ui.button(tr!("{} TexFlow on GitHub", "{} TexFlow no GitHub", icon::GITHUB_LOGO)).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(crate::update::REPO_URL));
+                }
+                let checking = self.checker.is_some();
+                let label = if checking { tr!("{} Checking…", "{} Procurando…", icon::ARROWS_CLOCKWISE) } else { tr!("{} Check for updates", "{} Procurar atualizações", icon::ARROWS_CLOCKWISE) };
+                if ui.add_enabled(!checking, egui::Button::new(label)).clicked() {
+                    self.check_for_updates();
+                }
+                ui.checkbox(&mut self.ed.settings.check_updates, tr!("Look for updates when TexFlow opens", "Procurar atualizações ao abrir o TexFlow"));
+                ui.separator();
+                ui.label(RichText::new(format!("TexFlow {}", crate::update::current())).small().color(theme::TEXT_DIM));
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                window_buttons(ui);
+                ui.add_space(10.0);
+                // A new version: highlighted until it is installed.
+                let pill = |ui: &mut egui::Ui, text: String, tip: &str| {
+                    ui.add(egui::Button::new(RichText::new(text).color(Color32::WHITE).strong()).fill(theme::ACCENT).corner_radius(12).min_size(egui::vec2(0.0, 24.0)))
+                        .on_hover_text(tip)
+                        .clicked()
+                };
+                if let Some(rel) = self.update_installed.clone() {
+                    if pill(ui, tr!("{} Restart to update", "{} Reiniciar para atualizar", icon::ARROWS_CLOCKWISE), &tr!("TexFlow {} is installed", "O TexFlow {} já está instalado", rel.version)) {
+                        self.dialog = Some(Dialog::update(rel, dialogs::UpdateStage::Ready));
+                    }
+                } else if let Some(rel) = self.update.clone()
+                    && pill(ui, tr!("{} New version {}", "{} Nova versão {}", icon::ARROW_CIRCLE_UP, rel.version), tr!("Click to see what is new and update", "Clique para ver as novidades e atualizar"))
+                {
+                    self.dialog = Some(Dialog::update(rel, dialogs::UpdateStage::Info));
+                }
+            });
         });
     }
 
@@ -1635,6 +1728,8 @@ impl eframe::App for TexFlowApp {
             self.ed.gesture += 1;
         }
         self.handle_input(&ctx);
+        self.poll_update(&ctx);
+        self.autosave(&ctx);
 
         egui::Panel::top("menu")
             .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(10, 6)))
@@ -1748,9 +1843,105 @@ impl eframe::App for TexFlowApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, SETTINGS_KEY, &self.ed.settings);
     }
+
+    /// Closed normally (everything saved, or the user chose not to): no copies to offer back.
+    fn on_exit(&mut self) {
+        if let Some(j) = self.autosave_job.take() {
+            let _ = j.join();
+        }
+        if let Some(r) = self.recovery.take() {
+            r.end();
+        }
+    }
 }
 
 impl TexFlowApp {
+    /// Answer of the update check.
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        if let Some(c) = &mut self.checker {
+            match c.poll() {
+                None => ctx.request_repaint_after(std::time::Duration::from_millis(300)),
+                Some(r) => {
+                    let manual = c.manual;
+                    self.checker = None;
+                    match r {
+                        Ok(rel) if crate::update::is_newer(&rel.version, crate::update::current()) => {
+                            if self.update_installed.as_ref().is_none_or(|i| i.version != rel.version) {
+                                self.update = Some(rel);
+                                if manual && self.dialog.is_none() {
+                                    self.update_shown = true;
+                                    self.dialog = Some(Dialog::update(self.update.clone().unwrap(), dialogs::UpdateStage::Info));
+                                }
+                            }
+                        }
+                        Ok(_) if manual => self.toast(tr!("You have the latest version ({})", "Você está com a versão mais recente ({})", crate::update::current())),
+                        Err(e) if manual => self.error(tr!("Could not check for updates: {e:#}", "Não deu para procurar atualizações: {e:#}";)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // On the welcome screen the news opens by itself, once.
+        if !self.update_shown
+            && self.tabs.is_empty()
+            && self.dialog.is_none()
+            && let Some(rel) = &self.update
+        {
+            self.update_shown = true;
+            self.dialog = Some(Dialog::update(rel.clone(), dialogs::UpdateStage::Info));
+        }
+    }
+
+    pub fn check_for_updates(&mut self) {
+        if self.checker.is_none() {
+            self.checker = Some(crate::update::Checker::start(true));
+        }
+    }
+
+    /// Writes copies of the documents with unsaved changes every few minutes (in the background).
+    fn autosave(&mut self, ctx: &egui::Context) {
+        let Some(session) = &self.recovery else { return };
+        let busy = self.autosave_job.as_ref().is_some_and(|j| !j.is_finished());
+        // Saved or closed: their copies go (not while a copy is being written).
+        if !busy {
+            for t in &mut self.tabs {
+                if (!t.doc.dirty || !self.ed.settings.autosave) && t.autosaved.take().is_some() {
+                    session.remove(t.recovery_id);
+                }
+            }
+        }
+        if !self.ed.settings.autosave || !self.tabs.iter().any(|t| t.doc.dirty && t.autosaved != Some(t.doc.edits)) {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let due = self.last_autosave + self.ed.settings.autosave_minutes.max(1) as f64 * 60.0;
+        if now < due {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(due - now));
+            return;
+        }
+        // Not in the middle of a stroke or of a dialog.
+        if busy || self.dialog.is_some() || ctx.input(|i| i.pointer.any_down()) {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            return;
+        }
+        self.last_autosave = now;
+        let dir = session.dir().to_owned();
+        let jobs: Vec<(u64, Document)> = self
+            .tabs
+            .iter_mut()
+            .filter(|t| t.doc.dirty && t.autosaved != Some(t.doc.edits))
+            .map(|t| {
+                t.autosaved = Some(t.doc.edits);
+                (t.recovery_id, t.doc.copy_for_save())
+            })
+            .collect();
+        self.autosave_job = Some(std::thread::spawn(move || {
+            for (id, d) in jobs {
+                let _ = crate::recovery::Session::write(&dir, id, &d);
+            }
+        }));
+    }
+
     pub fn confirm_quit(&mut self, ctx: &egui::Context) {
         self.quit_confirmed = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
